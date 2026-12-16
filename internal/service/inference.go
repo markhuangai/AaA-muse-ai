@@ -223,7 +223,62 @@ func expire(s *inference.State, events *[]inferenceEvent) {
 	}
 }
 
+type oauthAccessKey struct{}
+
+// WithOAuthAccess carries only the reference authenticated at the MCP boundary.
+// Concurrent tool calls share that immutable value, never the admission result.
+func WithOAuthAccess(ctx context.Context, access auth.OAuthAccess) context.Context {
+	return context.WithValue(ctx, oauthAccessKey{}, access)
+}
+
+func OAuthAccessFrom(ctx context.Context) (auth.OAuthAccess, bool) {
+	access, ok := ctx.Value(oauthAccessKey{}).(auth.OAuthAccess)
+	return access, ok
+}
+
+func logOAuthAdmission(logger *slog.Logger, ref inference.Ref, replay bool, duration time.Duration, err error) {
+	access, activity := ref.OAuth.Access, ref.OAuth.Activity
+	logger = logger.With("phase", "admission", "issuer", access.Issuer, "audience", access.Issuer+"/mcp",
+		"owner", access.Owner, "grant_id", access.GrantID, "grant_version", access.Version,
+		"oauth_client_id", activity.ClientID, "scope", activity.Scope, "destination", activity.RedirectURI,
+		"access_expires_at", activity.AccessUntil,
+		"submission_id", ref.SubmissionID, "receipt_replay", replay, "attempt", 1, "duration_ms", duration.Milliseconds(),
+		"linked_at", activity.Linked, "last_used_at_before", activity.LastUsed, "idle_expires_at_before", activity.Before,
+		"observed_at", activity.At)
+	if err == nil {
+		logger.Debug("oauth.exchange", "decision", "admit", "last_used_at", activity.At,
+			"idle_expires_at", activity.After, "transaction_outcome", "committed")
+		logger.Info("oauth.activity", "last_used_at", activity.At, "idle_expires_at", activity.After, "transaction_outcome", "committed")
+		return
+	}
+	var rejection *inference.Rejection
+	failure := sqlite.Classify(err)
+	if failure.Outcome != "uncertain" && errors.As(err, &rejection) {
+		logger.Warn("oauth.rejected", "reason", rejection.Reason, "transaction_outcome", rejection.Fields["transaction_outcome"])
+		return
+	}
+	if errors.Is(err, auth.ErrOAuthAccess) && failure.Outcome != "uncertain" {
+		reason := activity.Reason
+		if reason == "" {
+			reason = "invalid_access"
+		}
+		logger.Warn("oauth.rejected", "reason", reason, "transaction_outcome", failure.Outcome)
+		return
+	}
+	logger.Error("oauth.failed", "cause", failure.Reason, "sqlite_code", failure.Code,
+		"storage_phase", failure.Phase, "transaction_outcome", failure.Outcome)
+}
+
 func (b *Broker) run(ctx context.Context, logger *slog.Logger, ref inference.Ref, operation string, input any, action func(*inference.State, *[]inferenceEvent) (any, error)) (json.RawMessage, error) {
+	access, delegated := OAuthAccessFrom(ctx)
+	// A text tool can continue to wait for, cancel or deliver already admitted
+	// work. None of those follow-up transactions renews or needs the grant.
+	switch operation {
+	case "request_create", "media_create", "media_poll":
+		if delegated {
+			ref.OAuth = &inference.OAuthAdmission{Access: access}
+		}
+	}
 	pair, hook := inference.PairedHook(ctx)
 	hook = hook && ref.WorkerAuth != "" && ref.JobID != ""
 	ref.NativeWork = ref.NativeWork || hook
@@ -251,9 +306,14 @@ func (b *Broker) run(ctx context.Context, logger *slog.Logger, ref inference.Ref
 	var result json.RawMessage
 	var events []inferenceEvent
 	var observed map[string]any
+	var replay bool
 	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	err = b.repo.WithinInference(bounded, ref, func(s *inference.State) error {
+		if ref.OAuth != nil && ref.OAuth.Activity.At.IsZero() {
+			// A repository without an atomic OAuth fence must not run the tool.
+			return auth.ErrOAuthAccess
+		}
 		expID := ref.ExperimentID
 		if j := s.Jobs[ref.JobID]; j != nil {
 			expID = j.ExperimentID
@@ -279,9 +339,13 @@ func (b *Broker) run(ctx context.Context, logger *slog.Logger, ref inference.Ref
 			}
 		}
 		if s.Receipt != nil {
+			if ref.OAuth != nil && (s.Receipt.Principal != ref.Principal || s.Receipt.SubmissionID != ref.SubmissionID) {
+				return errors.New("invalid_receipt_identity")
+			}
 			if s.Receipt.InputHash != hash {
 				return inference.Reject("submission_conflict", 409)
 			}
+			replay = true
 			if operation == "claim" {
 				if err := validateClaimReplay(s, s.Receipt.Result); err != nil {
 					return err
@@ -289,6 +353,13 @@ func (b *Broker) run(ctx context.Context, logger *slog.Logger, ref inference.Ref
 			}
 			result = append(json.RawMessage{}, s.Receipt.Result...)
 			events = append(events, inferenceEvent{"receipt.replayed", slog.LevelInfo, []any{"submission_id", ref.SubmissionID, "receipt_principal", ref.Principal, "reason", "identical_committed_submission", "job_id", ref.JobID}})
+			if operation == "media_create" && ref.OAuth != nil {
+				var status MediaStatus
+				if err := json.Unmarshal(result, &status); err != nil || status.ID == "" {
+					return errors.New("invalid_media_receipt")
+				}
+				observed["operation_id"], observed["job_id"] = status.ID, status.ID
+			}
 			if operation == "create" {
 				var identity struct {
 					ID             string `json:"id"`
@@ -307,6 +378,12 @@ func (b *Broker) run(ctx context.Context, logger *slog.Logger, ref inference.Ref
 				var view inference.RequestView
 				if err := json.Unmarshal(result, &view); err != nil {
 					return err
+				}
+				if ref.OAuth != nil && view.ID == "" {
+					return errors.New("invalid_request_receipt")
+				}
+				if e := s.Experiments[view.ID]; e != nil {
+					observed["job_id"] = e.CurrentJobID
 				}
 				observed["operation_id"], observed["experiment_id"], observed["request_record_id"] = view.ID, view.ID, view.ID
 				observed["conversation_id"], observed["session_id"] = view.ConversationID, view.SessionID
@@ -332,6 +409,12 @@ func (b *Broker) run(ctx context.Context, logger *slog.Logger, ref inference.Ref
 		case inference.RequestView:
 			expID = v.ID
 			observed["conversation_id"], observed["session_id"], observed["request_record_id"], observed["worker_id"] = v.ConversationID, v.SessionID, v.ID, v.WorkerID
+			if e := s.Experiments[expID]; e != nil {
+				observed["job_id"] = e.CurrentJobID
+			}
+		case MediaStatus:
+			expID = v.ID
+			observed["job_id"] = v.ID
 		}
 		if r := s.Requests[expID]; r != nil {
 			observed["client_id"], observed["session_id"], observed["request_record_id"] = r.ClientID, r.SessionID, r.ID
@@ -377,6 +460,20 @@ func (b *Broker) run(ctx context.Context, logger *slog.Logger, ref inference.Ref
 		logger = logger.With("experiment_id", ref.ExperimentID, "job_id", ref.JobID, "worker_id", ref.WorkerID, "authenticated_principal", ref.Principal)
 		if ref.ExperimentID != "" {
 			logger = logger.With("operation_id", ref.ExperimentID)
+		}
+	}
+	if ref.OAuth != nil {
+		logOAuthAdmission(logger, ref, replay, b.now().Sub(started), err)
+		// Do not log raw storage errors or provisional results from an
+		// uncommitted admission. Preserve the normal tool rejection detail.
+		var failure *sqlite.Failure
+		if errors.As(err, &failure) && failure.Outcome == "uncertain" {
+			// A failed rollback can wrap a rejection. Never turn that into
+			// a definitive denial (or an invitation to reconnect).
+			return nil, errors.New("oauth_admission_uncertain")
+		}
+		if err != nil && !errors.As(err, &repositoryRejection) {
+			return nil, err
 		}
 	}
 	if operation != "poll" && operation != "sweep" && operation != "projection" {

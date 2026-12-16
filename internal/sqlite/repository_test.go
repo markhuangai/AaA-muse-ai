@@ -558,6 +558,61 @@ func TestDatabaseOpenHonorsDirectoryOwnershipHandoff(t *testing.T) {
 	}
 }
 
+func TestMigrationSevenPreservesHeldJobAndReceiptAcrossRestart(t *testing.T) {
+	path, ctx := privatePath(t), t.Context()
+	var ref inference.Ref
+	const result = `{"id":"reqsix"}`
+	func() {
+		repo, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer repo.Close()
+		for i := range 6 {
+			execute(t, repo, migrations[i])
+			execute(t, repo, "INSERT INTO aaa_schema_migrations(version,checksum) VALUES(?1,?2)", i+1, migrationChecksums[i])
+		}
+		enroll(t, repo, "worker")
+		ref = seedRequest(t, repo, "six", "worker", true)
+		ref.Principal, ref.SubmissionID = "client:alice", "pre-upgrade"
+		if err = repo.WithinInference(ctx, ref, func(s *inference.State) error {
+			job := s.Jobs[ref.JobID]
+			job.Held, job.State = true, "interrupted"
+			s.Receipt = &inference.Receipt{Principal: ref.Principal, SubmissionID: ref.SubmissionID, InputHash: "original", Result: []byte(result)}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err = repo.Bootstrap(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	repo := openRepo(t, path)
+	if err := repo.Ping(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Bootstrap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var slot string
+	var version, grants int
+	err := repo.db.QueryRowContext(ctx, `SELECT item_id,(SELECT max(version) FROM aaa_schema_migrations),
+		(SELECT count(*) FROM aaa_oauth_grants) FROM aaa_worker_slots WHERE worker_id='worker' AND lane='inference'`).Scan(&slot, &version, &grants)
+	if err != nil || slot != ref.JobID || version != 7 || grants != 0 {
+		t.Fatal(slot, version, grants, err)
+	}
+	if err := repo.WithinInference(ctx, ref, func(s *inference.State) error {
+		job := s.Jobs[ref.JobID]
+		if job == nil || !job.Held || job.State != "interrupted" || s.Receipt == nil ||
+			s.Receipt.InputHash != "original" || string(s.Receipt.Result) != result || s.Requests[ref.ExperimentID] == nil {
+			t.Fatal("pre-upgrade hold, history or receipt changed")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMigrationSixCarriesExistingHoldAndFencesEveryLane(t *testing.T) {
 	repo := openRepo(t, privatePath(t))
 	for i := range 5 {

@@ -37,14 +37,17 @@ var weeklyUsageSchema string
 //go:embed migrations/006_worker_control_lanes.sql
 var workerControlSchema string
 
+//go:embed migrations/007_mcp_oauth.sql
+var oauthSchema string
+
 const (
-	SchemaVersion = 6
+	SchemaVersion = 7
 	Path          = "/var/lib/aaa-muse-ai/state/broker.sqlite3"
 	BusyTimeoutMS = 2000
 	EngineVersion = "3.54.1"
 )
 
-var migrations = [SchemaVersion]string{schema, portalSchema, pullSchema, workerUpdateSchema, weeklyUsageSchema, workerControlSchema}
+var migrations = [SchemaVersion]string{schema, portalSchema, pullSchema, workerUpdateSchema, weeklyUsageSchema, workerControlSchema, oauthSchema}
 var migrationChecksums = func() (result [SchemaVersion]string) {
 	for index, migration := range migrations {
 		result[index] = fmt.Sprintf("%x", sha256.Sum256([]byte(migration)))

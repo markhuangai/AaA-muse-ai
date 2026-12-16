@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from media_mcp import MCPMedia
+from oauth_connector import Connector
 from product import Product
 from service import LABEL, require
 from worker_setup import run
@@ -38,6 +39,11 @@ def multipart(fields, image, kind):
 
 
 class MediaFlow(MCPMedia, Product):
+    def configuration(self, generated=False):
+        config = super().configuration(generated)
+        config["mcp-oauth"] = {"origin": self.proxy.origin}
+        return config
+
     def decode_export(self, body):
         script = ('import {readFileSync} from "node:fs"; import {decodeExport} from "./tools/qualification-evidence.mjs"; '
                   'process.stdout.write(JSON.stringify(decodeExport(readFileSync(0, "utf8"))));')
@@ -88,6 +94,8 @@ class MediaFlow(MCPMedia, Product):
         self.ready(self.sibling, self.sibling_origin)
         self.mcp_preflight()
         self.mcp_timeout_contract()
+        self.connector = Connector(self)
+        self.connector.prepare()
         worker = self.environment("media", mount_system_tmp=True)
         worker["slot"] = "media"
         self.install(worker, self.prompt())
@@ -119,7 +127,8 @@ class MediaFlow(MCPMedia, Product):
                 return json.loads(data)["job_id"]
 
             if case == "prompt_video":
-                identity = self.mcp_call("generate_video", fields)["job_id"]
+                identity = self.connector.accepted("generate_video", fields)["job_id"]
+                require(self.mcp_call("generate_video", fields)["job_id"] == identity, "direct video replay changed owner")
                 pending = self.mcp_call("download_video", {"job_id": identity})
                 require(pending.get("retry_after_seconds") == 60 and "download_url" not in pending,
                         "pending video produced a URL")
@@ -220,6 +229,7 @@ class MediaFlow(MCPMedia, Product):
             jobs.append((identity, timestamp(expires_at)))
             links[identity] = path
         self.mcp_text(worker, mcp_jobs[-1][2])
+        self.connector.disconnect(mcp_jobs[-1][2])
         self.cancel_during_upload(worker, video, prompt)
         self.expire(jobs, links)
 

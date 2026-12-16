@@ -23,6 +23,28 @@ export interface Settings {
   effective_yaml: string;
   capabilities: string[];
 }
+export interface MCPConnection {
+  id: string;
+  owner: string;
+  destination: string;
+  linked_at: string;
+  last_used_at: string | null;
+  idle_expires_at: string;
+  status: 'active' | 'expired' | 'revoked';
+}
+export interface MCPConnections { endpoint: string; connections: MCPConnection[] }
+
+const grantID = /^[a-f0-9]{32}$/;
+function instant(value: unknown) {
+  return typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value) && Number.isFinite(Date.parse(value));
+}
+function isConnection(value: unknown): value is MCPConnection {
+  return object(value) && Object.keys(value).length === 7 && typeof value.id === 'string' && grantID.test(value.id) &&
+    typeof value.owner === 'string' && !!value.owner && typeof value.destination === 'string' && !!value.destination &&
+    instant(value.linked_at) && (value.last_used_at === null || instant(value.last_used_at)) && instant(value.idle_expires_at) &&
+    (value.status === 'active' || value.status === 'expired' || value.status === 'revoked');
+}
+
 export interface BrowserReport {
   event: 'portal.state_stale' | 'portal.render_failed' | 'portal.worker_state_stale' | 'portal.history_load_failed' | 'portal.cancel_result';
   build: string;
@@ -62,6 +84,8 @@ export interface API {
   logout(operation: string, signal: AbortSignal): Promise<void>;
   settings(operation: string, signal: AbortSignal): Promise<{ value: Settings; requestID: string }>;
   createClientKey(name: string, key: string, operation: string, signal: AbortSignal): Promise<{ value: string; requestID: string }>;
+  mcpConnections(operation: string, signal: AbortSignal): Promise<{ value: MCPConnections; requestID: string }>;
+  revokeConnection(id: string, operation: string, signal: AbortSignal): Promise<{ requestID: string }>;
   workers(operation: string, signal: AbortSignal): Promise<{ value: Worker[]; requestID: string }>;
   renameWorker(id: string, name: string, operation: string, signal: AbortSignal): Promise<{ value: Worker; requestID: string }>;
   revokeWorker(id: string, operation: string, signal: AbortSignal): Promise<{ value: Worker; requestID: string }>;
@@ -157,6 +181,24 @@ export class BrowserAPI implements API {
       throw new APIError('invalid_response', result.status, result.requestID);
     }
     return { value: result.data.name, requestID: result.requestID };
+  }
+
+  async mcpConnections(operation: string, signal: AbortSignal) {
+    const { data, status, requestID } = await this.request('/api/v1/portal/mcp-connections', 'GET', operation, signal);
+    if (status !== 200 || !object(data) || Object.keys(data).length !== 2 || typeof data.endpoint !== 'string' ||
+      !Array.isArray(data.connections) || !data.connections.every(isConnection) ||
+      new Set(data.connections.map(connection => connection.id)).size !== data.connections.length ||
+      (data.endpoint ? !/^https:\/\/[^\s/?#@]+\/mcp$/.test(data.endpoint) : data.connections.length !== 0)) {
+      throw new APIError('invalid_response', status, requestID);
+    }
+    return { value: { endpoint: data.endpoint, connections: data.connections }, requestID };
+  }
+
+  async revokeConnection(id: string, operation: string, signal: AbortSignal) {
+    if (!grantID.test(id)) throw new APIError('invalid_connection_id');
+    const result = await this.request(`/api/v1/portal/mcp-connections/${id}/revoke`, 'POST', operation, signal);
+    if (result.status !== 204) throw new APIError('invalid_response', result.status, result.requestID);
+    return { requestID: result.requestID };
   }
 
   async report(value: BrowserReport, signal: AbortSignal) {

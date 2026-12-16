@@ -1,4 +1,4 @@
-import { APIError, BUILD, randomHex, schedule, type API, type BrowserReport, type Schedule, type Settings } from './api';
+import { APIError, BUILD, randomHex, schedule, type API, type BrowserReport, type MCPConnections, type Schedule, type Settings } from './api';
 import { Reports } from './reports';
 import { WorkersController } from './worker-controller';
 import { HistoryController } from './history-controller';
@@ -33,7 +33,21 @@ export const browserSystem: System = {
     channel.close();
   },
 };
+interface ConnectionsView {
+  data: MCPConnections | null;
+  loading: boolean;
+  stale: boolean;
+  lastGood: number | null;
+  message: string;
+  operationID: string;
+  requestID: string;
+}
+const emptyConnections = (): ConnectionsView => ({
+  data: null, loading: false, stale: false, lastGood: null, message: '', operationID: '', requestID: '',
+});
 export interface View {
+  mcp: ConnectionsView;
+  revoke: { id: string; pending: boolean; message: string; operationID: string; requestID: string } | null;
   page: 'settings' | 'workers' | 'requests';
   phase: 'login' | 'signing_in' | 'restoring' | 'restore_failed' | 'authenticated' | 'signing_out' | 'logout_unconfirmed';
   settings: Settings | null;
@@ -45,7 +59,7 @@ export interface View {
   operationID: string;
   keySave: { pending: boolean; message: string; requestID: string; operationID: string } | null;
 }
-const initial = (page: View['page'] = 'settings'): View => ({ page, phase: 'login', settings: null, loading: false, stale: false, lastGood: null, message: '', requestID: '', operationID: '', keySave: null });
+const initial = (page: View['page'] = 'settings'): View => ({ page, phase: 'login', settings: null, loading: false, stale: false, lastGood: null, message: '', requestID: '', operationID: '', keySave: null, mcp: emptyConnections(), revoke: null });
 
 export class PortalController {
   #view = initial();
@@ -57,6 +71,8 @@ export class PortalController {
   #visibility = () => {};
   #refreshing = false;
   #settingsVersion = 0;
+  #mcpVersion = 0;
+  #mcpTimer = () => {};
   #attempt = 0;
   #loggingOut = false;
   #stopSignOut: () => void;
@@ -84,6 +100,8 @@ export class PortalController {
   private change(patch: Partial<View>) { this.#view = { ...this.#view, ...patch }; for (const listener of this.#listeners) listener(); }
   private cancel() {
     this.#generation++;
+    this.#mcpVersion++;
+    this.#mcpTimer();
     this.#abort.abort();
     this.#abort = new AbortController();
     this.#refreshTimer(); this.#freshnessTimer(); this.#visibility();
@@ -155,7 +173,10 @@ export class PortalController {
     if (page === this.#view.page) return;
     this.workers.reset();
     this.history.reset();
-    this.change({ page });
+    this.#mcpVersion++;
+    this.#mcpTimer();
+    this.change({ page, mcp: emptyConnections() });
+    if (page === 'settings') void this.refreshConnections();
     if (page === 'workers' && this.#view.phase === 'authenticated') this.workers.activate();
     if (page === 'requests' && this.#view.phase === 'authenticated') this.history.activate();
   }
@@ -183,6 +204,7 @@ export class PortalController {
   async refresh() {
     if (this.#view.phase !== 'authenticated') return;
     this.freshness();
+    void this.refreshConnections();
     if (this.#refreshing) return;
     this.#refreshing = true;
     const generation = this.#generation;
@@ -214,6 +236,66 @@ export class PortalController {
     }
   }
 
+  private connectionFreshness() {
+    const { mcp } = this.#view;
+    if (mcp.stale || mcp.lastGood === null || this.system.now() - mcp.lastGood < 60_000) return;
+    this.change({ mcp: { ...mcp, stale: true, message: 'Connections are out of date. Refresh before revoking.' } });
+    this.report('stale_data', mcp.operationID, mcp.requestID, 0, mcp.lastGood);
+  }
+
+  async refreshConnections() {
+    if (this.#view.phase !== 'authenticated' || this.#view.page !== 'settings' || this.#view.revoke?.pending) return;
+    this.connectionFreshness();
+    if (this.#view.mcp.loading) return;
+    const version = ++this.#mcpVersion;
+    const operationID = this.system.id(), start = this.system.now();
+    this.change({ mcp: { ...this.#view.mcp, loading: true } });
+    try {
+      const { value, requestID } = await this.api.mcpConnections(operationID, this.#abort.signal);
+      if (version !== this.#mcpVersion) return;
+      this.#mcpTimer();
+      this.change({ mcp: { data: value, loading: false, stale: false, lastGood: this.system.now(), message: '', operationID, requestID } });
+      this.#mcpTimer = this.system.schedule(() => this.connectionFreshness(), 60_000);
+    } catch (error) {
+      if (version !== this.#mcpVersion) return;
+      const failure = error instanceof APIError ? error : new APIError('request_failed');
+      if (failure.status === 401) { this.endSession('Your session ended. Sign in again.', failure.requestID, operationID); return; }
+      this.change({ mcp: { ...this.#view.mcp, stale: true, loading: false, operationID, requestID: failure.requestID,
+        message: 'Could not refresh connections. Check the service and try again.' } });
+      this.report(failure.causeCode === 'request_timeout' ? 'request_timeout' : failure.status >= 500 ? 'service_unavailable' : 'request_failed',
+        operationID, failure.requestID, this.system.now() - start, this.#view.mcp.lastGood);
+    }
+  }
+
+  async revokeConnection(id: string) {
+    this.connectionFreshness();
+    const { phase, page, revoke, mcp, settings, stale } = this.#view;
+    if (phase !== 'authenticated' || page !== 'settings' || !settings || stale || revoke?.pending || mcp.stale ||
+      !mcp.data?.connections.some(row => row.id === id && row.status === 'active')) return;
+    // A GET issued before this mutation cannot establish its outcome, even if it arrives last.
+    this.#mcpVersion++;
+    this.#mcpTimer();
+    const generation = this.#generation;
+    const operationID = this.system.id(), start = this.system.now();
+    this.change({ mcp: { ...mcp, stale: true, loading: false }, revoke: { id, pending: true, operationID, requestID: '', message: 'Revoking connection…' } });
+    try {
+      const { requestID } = await this.api.revokeConnection(id, operationID, this.#abort.signal);
+      if (generation !== this.#generation) return;
+      this.change({ revoke: { id, pending: false, operationID, requestID, message: 'Connection revoked.' } });
+    } catch (error) {
+      if (generation !== this.#generation) return;
+      const failure = error instanceof APIError ? error : new APIError('request_failed');
+      if (failure.status === 401) { this.endSession('Your session ended. Sign in again.', failure.requestID, operationID); return; }
+      const rejected = [400, 403, 404, 409, 429].includes(failure.status);
+      this.change({ revoke: { id, pending: false, operationID, requestID: failure.requestID,
+        message: rejected ? 'Revocation was rejected. Review the current status.' :
+          'Revocation outcome unknown. Check the refreshed status before retrying.' } });
+      this.report(failure.causeCode === 'request_timeout' ? 'request_timeout' : 'request_failed',
+        operationID, failure.requestID, this.system.now() - start, mcp.lastGood);
+    }
+    await this.refreshConnections();
+  }
+
   async createClientKey(name: string, key: string) {
     if (this.#view.phase !== 'authenticated' || this.#view.keySave?.pending) return;
     const generation = this.#generation;
@@ -241,9 +323,9 @@ export class PortalController {
     }
   }
 
-  private report(cause: BrowserReport['cause'], operation: string, requestID: string, duration: number) {
+  private report(cause: BrowserReport['cause'], operation: string, requestID: string, duration: number, lastGood = this.#view.lastGood) {
     this.reports.add({ event: 'portal.state_stale', component: 'settings', cause, request_id: requestID, operation_id: operation,
-      expected_state: 'fresh', observed_state: 'stale', last_good_at: this.#view.lastGood === null ? null : new Date(this.#view.lastGood).toISOString(),
+      expected_state: 'fresh', observed_state: 'stale', last_good_at: lastGood === null ? null : new Date(lastGood).toISOString(),
       duration_ms: Math.max(0, duration), attempt: this.#attempt || 1 });
   }
 

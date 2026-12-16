@@ -19,8 +19,8 @@ from service import require
 
 
 class MCPMedia:
-    def mcp_call(self, name="", args=None, key=None, offline=False):
-        fixture = {"endpoint": self.proxy.origin + "/mcp", "cert": str(self.proxy.cert),
+    def mcp_call(self, name="", args=None, key=None, offline=False, protocol=""):
+        fixture = {"protocol": protocol, "endpoint": self.proxy.origin + "/mcp", "cert": str(self.proxy.cert),
                    "key": self.client if key is None else key, "tool": name, "arguments": args or {}}
         result = subprocess.run([".artifacts/integration-tools/mcp-client"], input=json.dumps(fixture),
                                 capture_output=True, text=True, timeout=75)
@@ -31,6 +31,7 @@ class MCPMedia:
             self.private("mcp-exchange-failed.txt", result.stderr)
         require(result.returncode == 0, "MCP SDK call failed")
         exchange = json.loads(result.stdout)
+        require(exchange["protocol"] == (protocol or "2026-07-28"), "MCP negotiated a different protocol")
         response = exchange["result"]
         if not name:
             return response["tools"]
@@ -69,6 +70,7 @@ class MCPMedia:
         path = self.link_path(link)
         require(re.fullmatch(r"/downloads/[0-9a-f]{32}/muse_download_[A-Za-z0-9_-]{43}", path), "incorrect link credential shape")
         self.secrets.append(path.rsplit("/", 1)[-1])
+        self.connector.check_link(kind, identity, link, body)
         code, headers, actual = self.proxy_exchange(path)
         require(code == 200 and actual == body and headers["Cache-Control"] == "no-store"
                 and headers["Content-Disposition"].endswith(".wav" if kind == "wav" else ".mp4"),
@@ -113,7 +115,7 @@ class MCPMedia:
         for key in (None, self.admin, self.portal):
             status, headers, _ = self.proxy_exchange("/mcp", key=key, data=initialize)
             require(status == 401, "non-client authority connected to MCP")
-            self.mcp_rejection(headers["X-Request-Id"], "auth.denied", "role_not_permitted")
+            self.mcp_rejection(headers["X-Request-Id"], "oauth.rejected", "invalid_token" if key else "unauthorized")
         status, headers, _ = self.proxy_exchange("/mcp", key=self.client, data=initialize, headers={"Origin": self.proxy.origin})
         require(status == 200 and headers["Cache-Control"] == "no-store" and headers.get("Mcp-Session-Id") is None,
                 "MCP handshake was cached or created a sticky session")
@@ -193,8 +195,11 @@ class MCPMedia:
                       "submission_id": secrets.token_hex(16)}
             if frequency == 526:
                 fields["timeout_seconds"] = 1800
-            job = self.mcp_call("generate_wav", fields)
+            job = self.connector.accepted("generate_wav", fields) if jobs else self.mcp_call("generate_wav", fields)
             identity = job["job_id"]
+            replay = self.connector.accepted("generate_wav", fields, sibling=True)
+            require(replay["job_id"] == identity and replay["deadline_at"] == job["deadline_at"],
+                    "cross-broker OAuth retry created work or moved the job deadline")
             status = self.checked("/api/v1/media/jobs", self.client, "POST", {**fields, "format": "wav"}, want=202,
                                   origin=self.sibling_origin)[0]
             require(status["job_id"] == identity and job["status"] == "queued" and job["deadline_at"] == status["deadline_at"] and
@@ -267,6 +272,7 @@ class MCPMedia:
     def mcp_diagnostic(self, selector, identity, origin, *, allow_absent=False):
         status, _, body = self.api("/api/v1/admin/diagnostics/export?" + selector + "=" + identity, self.admin, origin=origin)
         require(status == 200, "MCP diagnostic export unavailable")
+        self.assert_private(body.decode())
         if allow_absent:
             records = body.splitlines()
             if len(records) == 1:
@@ -302,7 +308,9 @@ class MCPMedia:
         require(not self.status(worker)["qualification_history"], "MCP regression assumes a fresh unqualified worker")
         started = time.monotonic()
         with ThreadPoolExecutor(max_workers=1) as client:
-            pending = client.submit(self.mcp_call, "ask_muse", fields, offline=bool(secret_path))
+            previous = self.connector.connections()[self.connector.identity]
+            pending = client.submit(self.mcp_call, "ask_muse", fields,
+                                    key=self.connector.access if secret_path else None, offline=bool(secret_path))
             grants = []
 
             def pulled():
@@ -320,8 +328,13 @@ class MCPMedia:
             request_id = view["operation_id"]
             require(view["context"]["messages"] == [{"type": "message", "role": "user", "text": fields["prompt"]}]
                     and view["context"]["tools"] == [], "MCP text changed the prompt or enabled host tools")
+            current = self.connector.connections()[self.connector.identity]
             if secret_path:
+                require(current["idle_expires_at"] != previous["idle_expires_at"] and current.get("last_used_at"),
+                        "text admission did not renew the grant before the worker answered")
                 time.sleep(max(0, 32 - (time.monotonic() - started)))
+            else:
+                require(current == previous, "direct text admission renewed OAuth")
             self.cli(worker, "decision-submit", "--job-id", identity, "--input", "-",
                      input_text=json.dumps({"type": "final", "text": final_text}))
             require(self.tick(worker)["outcome"] == "settled", "MCP text worker did not settle its native claim")
@@ -330,6 +343,9 @@ class MCPMedia:
             require(self.proxy.mcp_reply_lost.is_set(), "five-minute MCP route failed before the ordinary write timeout")
         else:
             require(first["text"] == "pong" and first["request_id"] == request_id, "first call did not complete on a fresh worker")
+        replay = self.connector.accepted("ask_muse", fields, sibling=True)
+        require(replay["request_id"] == request_id and replay["text"] == final_text,
+                "cross-broker OAuth text replay changed the accepted answer")
         answer = self.mcp_call("ask_muse", fields)
         require(answer["request_id"] == request_id and answer["text"] == final_text, "lost reply re-executed or changed the accepted answer")
         http_events = self.mcp_diagnostic("request_id", answer["_request_id"], self.origin_url)

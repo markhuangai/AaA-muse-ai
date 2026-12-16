@@ -19,12 +19,15 @@ RUN npm run check --workspace portal && VITE_SOURCE_SHA=${SOURCE_SHA} npm run bu
 FROM go-base AS build
 COPY go.mod go.sum ./
 RUN go mod download \
-    && mkdir -p /out/sqlite-licenses /out/mcp-licenses /out/image-licenses /out/mimetype-licenses /out/mod-licenses \
+    && mkdir -p /out/sqlite-licenses /out/mcp-licenses /out/image-licenses /out/mimetype-licenses /out/mod-licenses /out/oauth-licenses /out/jwt-licenses /out/uuid-licenses \
     && cp "$(go list -m -f '{{.Dir}}' modernc.org/sqlite)"/LICENSE* /out/sqlite-licenses/ \
     && cp "$(go list -m -f '{{.Dir}}' github.com/modelcontextprotocol/go-sdk)"/LICENSE /out/mcp-licenses/ \
     && cp "$(go list -m -f '{{.Dir}}' golang.org/x/image)"/LICENSE /out/image-licenses/ \
     && cp "$(go list -m -f '{{.Dir}}' github.com/gabriel-vasile/mimetype)"/LICENSE /out/mimetype-licenses/ \
-    && cp "$(go list -m -f '{{.Dir}}' golang.org/x/mod)"/LICENSE /out/mod-licenses/
+    && cp "$(go list -m -f '{{.Dir}}' golang.org/x/mod)"/LICENSE /out/mod-licenses/ \
+    && cp "$(go list -m -f '{{.Dir}}' github.com/go-oauth2/oauth2/v4)"/LICENSE /out/oauth-licenses/ \
+    && cp "$(go list -m -f '{{.Dir}}' github.com/golang-jwt/jwt/v5)"/LICENSE /out/jwt-licenses/ \
+    && cp "$(go list -m -f '{{.Dir}}' github.com/google/uuid)"/LICENSE /out/uuid-licenses/
 COPY cmd ./cmd
 COPY internal ./internal
 COPY --from=frontend /tmp/worker-update-from /tmp/worker-update-from
@@ -52,6 +55,9 @@ COPY --from=build /out/mcp-licenses/ /usr/share/aaa-muse-ai/licenses/mcp-go-sdk/
 COPY --from=build /out/image-licenses/ /usr/share/aaa-muse-ai/licenses/x-image/
 COPY --from=build /out/mimetype-licenses/ /usr/share/aaa-muse-ai/licenses/mimetype/
 COPY --from=build /out/mod-licenses/ /usr/share/aaa-muse-ai/licenses/x-mod/
+COPY --from=build /out/oauth-licenses/ /usr/share/aaa-muse-ai/licenses/go-oauth2/
+COPY --from=build /out/jwt-licenses/ /usr/share/aaa-muse-ai/licenses/golang-jwt/
+COPY --from=build /out/uuid-licenses/ /usr/share/aaa-muse-ai/licenses/google-uuid/
 COPY --from=frontend /src/portal/dist /usr/share/aaa-muse-ai/portal
 COPY --from=frontend /src/node_modules/@fontsource/geist/LICENSE /usr/share/aaa-muse-ai/licenses/geist-OFL.txt
 COPY --from=frontend /src/node_modules/@fontsource/geist-mono/LICENSE /usr/share/aaa-muse-ai/licenses/geist-mono-OFL.txt

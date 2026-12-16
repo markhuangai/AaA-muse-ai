@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -37,10 +38,15 @@ type Handler struct {
 	Logger     *slog.Logger
 	Redactor   *diagnostics.Redactor
 	ClientKeys *config.ClientKeyFile
-	Random     io.Reader
-	Now        func() time.Time
-	Failed     <-chan struct{}
-	mcpHandler http.Handler
+	// In production this exact-hash check is installed even when issuing
+	// OAuth credentials is disabled, because the store may retain grants.
+	CheckOAuthCredential func(context.Context, string) (bool, error)
+	ObserveOAuthKeys     func(context.Context, *slog.Logger) error
+	Random               io.Reader
+	Now                  func() time.Time
+	Failed               <-chan struct{}
+	mcpHandler           http.Handler
+	oauth                *oauthHTTP
 }
 
 type response struct {
@@ -160,8 +166,16 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	if w.mcp {
 		w.capture, w.captureReason = false, "mcp_exchange_omitted"
 	}
-	if route == "/api/v1/portal/login" {
-		w.captureReason = "credentials_omitted"
+	publicOAuth := publicOAuthRoute(route)
+	if route == "/api/v1/portal/login" || publicOAuth || route == oauthConnections || route == oauthDisconnect {
+		w.capture, w.captureReason = false, "credentials_omitted"
+	}
+	oauthRequest := h.oauth != nil && (publicOAuth || w.mcp || route == oauthConnections || route == oauthDisconnect)
+	if oauthRequest {
+		logger = logger.With("issuer", h.oauth.origin, "audience", h.oauth.origin+mcpRoute, "attempt", 1)
+		if h.Service != nil {
+			logger = logger.With("version", h.Service.Build().Version)
+		}
 	}
 	role := "unauthenticated"
 	portalSessionID := ""
@@ -191,6 +205,20 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		if w.captureReason != "" {
 			captureKind = w.captureReason
 		}
+		if oauthRequest {
+			if w.writeErr != nil {
+				detail = "client_write_failed"
+			}
+			result := outcome
+			if w.code >= 500 {
+				result = "failed"
+			} else if w.code >= 400 {
+				result = "rejected"
+			}
+			logger.Debug("oauth.exchange", "phase", route, "method", r.Method, "role", role, "status", w.code,
+				"expected_state", "valid_request", "observed_state", result, "outcome", result, "duration_ms", h.Now().Sub(started).Milliseconds(),
+				"response_capture", captureKind, "attempted_bytes", w.attempted, "written_bytes", w.written)
+		}
 		logger.Debug("request.exchange", "method", r.Method, "role", role, "status", w.code, "response", w.body.String(), "response_capture", captureKind, "outcome", outcome, "write_error", detail, "attempted_bytes", w.attempted, "written_bytes", w.written)
 		level := slog.LevelInfo
 		if (route == "/api/v1/worker/pull" || route == workerPresenceRoute || route == taskPresenceRoute) && w.code == http.StatusOK && outcome == "completed" {
@@ -206,21 +234,43 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 				"portal_session_id", portalSessionID, "status", w.code, "outcome", outcome, "attempt", 1, "duration_ms", h.Now().Sub(started).Milliseconds())
 		}
 	}()
-	if operation := r.Header.Get("X-Portal-Operation-Id"); operation != "" {
+	if publicOAuth {
+		h.serveOAuth(w, r, logger, route)
+		return
+	}
+	if operation := r.Header.Get("X-Portal-Operation-Id"); operation != "" && !(w.mcp && h.oauth != nil) {
 		if !opaqueID.MatchString(operation) {
 			writeJSON(w, 400, map[string]any{"error": "invalid_operation_id"})
 			return
 		}
 		logger = logger.With("operation_id", operation, "portal_operation_id", operation)
 	}
-	if h.ClientKeys != nil {
+	if h.ObserveOAuthKeys != nil {
+		if err := h.ObserveOAuthKeys(r.Context(), logger); err != nil {
+			logger.Error("oauth.failed", "phase", "key_observation", "cause", "key_reconciliation_failed", "outcome", "direct_roles_retained")
+		}
+	} else if h.ClientKeys != nil {
 		if err := h.ClientKeys.Refresh(); err != nil {
 			failure := err.(*config.ClientKeyError)
 			logger.Error("client_key.reload_failed", "stage", failure.Stage, "cause", failure.Cause, "outcome", "retained_last_valid")
 		}
 	}
 	role, clientID := h.Authority.Identity(r.Header.Get("Authorization"))
-	if clientID != "" {
+	if role != "unauthenticated" && !h.checkDirectOAuthNamespace(w, r, logger) {
+		return
+	}
+
+	if w.mcp && h.oauth != nil {
+		var ok bool
+		r, role, clientID, ok = h.oauth.mcpIdentity(w, r, logger, role, clientID)
+		if !ok {
+			return
+		}
+		if access, authorized := service.OAuthAccessFrom(r.Context()); authorized {
+			logger = logger.With("grant_id", access.GrantID, "owner", access.Owner)
+		}
+	}
+	if _, oauthAuthorized := service.OAuthAccessFrom(r.Context()); clientID != "" && !oauthAuthorized {
 		logger = logger.With("client_id", clientID)
 	}
 	if route == "unmatched" {
@@ -280,6 +330,9 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	if route == "/api/v1/portal/session" && !hasAuthorization && cookie == "" {
 		portalError(w, &service.PortalError{Reason: "invalid_session", Status: 401})
+		return
+	}
+	if route == oauthDisconnect && hasAuthorization && !allowPortalWrite(w, r, logger) {
 		return
 	}
 	var identity workerView
@@ -393,6 +446,8 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	switch route {
 	case "/api/v1/portal/login", "/api/v1/portal/logout", "/api/v1/portal/session", "/api/v1/portal/settings", "/api/v1/portal/events":
 		h.portalRequest(w, r, logger, route, browserSession, body)
+	case oauthConnections, oauthDisconnect:
+		h.connections(w, r, logger, route, requestedWorker, body)
 	case "/api/v1/portal/client-keys":
 		h.createClientKey(w, r, logger, body)
 	case "/healthz":

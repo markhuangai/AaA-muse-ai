@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
+	"net/url"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -30,6 +32,9 @@ type Config struct {
 	Server struct {
 		Listen string `yaml:"listen" json:"listen"`
 	} `yaml:"server" json:"server"`
+	MCPOAuth struct {
+		Origin string `yaml:"origin" json:"origin"`
+	} `yaml:"mcp-oauth" json:"mcp_oauth"`
 	Management struct {
 		Key Secret `yaml:"key" json:"key"`
 	} `yaml:"management" json:"management"`
@@ -252,6 +257,9 @@ func (c Config) Validate() error {
 	if err != nil || portErr != nil || p < 1 || p > 65535 {
 		return bad("server.listen", "invalid_address")
 	}
+	if c.MCPOAuth.Origin != "" && !canonicalHTTPSOrigin(c.MCPOAuth.Origin) {
+		return bad("mcp-oauth.origin", "canonical_https_origin_required")
+	}
 	if strings.TrimSpace(string(c.Portal.Password)) == "" {
 		return bad("control-portal.password", "required")
 	}
@@ -307,4 +315,45 @@ func (c Config) Secrets() []string {
 		values = append(values, string(key))
 	}
 	return values
+}
+
+// The configured value is used verbatim for issuer, audience and challenges.
+// Require the same representation a browser sends in its Origin header.
+var dnsLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func canonicalHTTPSOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || origin != "https://"+u.Host || u.Hostname() == "" || strings.ContainsAny(u.Host, "%@") {
+		return false
+	}
+	host := u.Hostname()
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.String()
+		if ip.Is6() {
+			host = "[" + host + "]"
+		}
+	} else {
+		if len(host) > 253 {
+			return false
+		}
+		labels := strings.Split(host, ".")
+		for _, label := range labels {
+			if !dnsLabel.MatchString(label) {
+				return false
+			}
+		}
+		// Numeric final components may be interpreted as non-canonical IPs.
+		last := labels[len(labels)-1]
+		if strings.Trim(last, "0123456789") == "" || strings.HasPrefix(last, "0x") {
+			return false
+		}
+	}
+	if port := u.Port(); port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 || p == 443 || strconv.Itoa(p) != port {
+			return false
+		}
+		host += ":" + port
+	}
+	return u.Host == host
 }

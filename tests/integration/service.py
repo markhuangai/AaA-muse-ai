@@ -20,7 +20,7 @@ RUNTIME_EXECUTABLE = "usr/local/bin/service"
 DIAGNOSTICS = "/var/lib/aaa-muse-ai/diagnostics"
 SQLITE_STATE = "/var/lib/aaa-muse-ai/state"
 SQLITE_FILE = SQLITE_STATE + "/broker.sqlite3"
-SQLITE_SCHEMA = 6
+SQLITE_SCHEMA = 7
 SQLITE_FIXTURE_SETTINGS = "PRAGMA foreign_keys=ON;\nPRAGMA synchronous=FULL;\n"
 LABEL = "io.aaa-muse.test-owner"
 PORTAL_ASSET = re.compile(r"assets/.+-[A-Za-z0-9_-]{8,}\.(?:js|css|woff2|woff|svg)")
@@ -147,7 +147,7 @@ class Harness:
                              "usr/share/aaa-muse-ai/portal/index.html",
                              *("usr/share/aaa-muse-ai/licenses/" + name for name in
                                ("geist-OFL.txt", "geist-mono-OFL.txt", "x-image/LICENSE", "mimetype/LICENSE", "x-mod/LICENSE",
-                                "mcp-go-sdk/LICENSE"))):
+                                "mcp-go-sdk/LICENSE", "go-oauth2/LICENSE", "golang-jwt/LICENSE", "google-uuid/LICENSE"))):
                     require(name in files and files[name].size > 0, "missing runtime file " + name)
                 require(b"ID=alpine" in fs.extractfile(files["etc/os-release"]).read().splitlines(),
                         "runtime metadata is not Alpine")
@@ -344,6 +344,24 @@ class Harness:
         require(status["build"]["version"] == package_receipt["version"] and status["build"]["worker_package"]["version"] == package_receipt["version"] and status["build"]["worker_package"]["sha256"] == package_receipt["sha256"], "paired image metadata differs from the tested worker bytes")
         require("worker_package" not in status["configuration"], "worker release metadata remains operator configuration")
         self.assert_private(body.decode())
+        for path in ("/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource",
+                     "/.well-known/oauth-authorization-server", "/oauth/authorize"):
+            require(self.request(origin, path)[0] == 404, "unconfigured OAuth endpoint was published")
+        for key in (None, self.admin, self.portal):
+            code, headers, _ = self.request(origin, "/mcp", key, method="POST")
+            require(code == 401 and headers.get("WWW-Authenticate") == "Bearer",
+                    "disabled MCP advertised a connector issuer")
+            _, _, denied_body = self.request(origin, "/api/v1/admin/diagnostics/export?request_id=" +
+                                               headers["X-Request-Id"], self.admin)
+            metadata, denied_events = self.decode_export(denied_body)
+            require(metadata["complete"] and any(e["msg"] == "auth.denied" and e.get("reason") == "role_not_permitted"
+                                                 for e in denied_events), "direct-only MCP lost authority diagnosis")
+        call = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode()
+        code, _, discovery = self.request(origin, "/mcp", self.client, "POST", call,
+            {"Origin": "https://" + urllib.parse.urlsplit(origin).netloc, "MCP-Protocol-Version": "2025-11-25",
+             "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+        require(code == 200 and len(json.loads(discovery)["result"]["tools"]) == 5 and b"securitySchemes" not in discovery,
+                "direct-only tool discovery changed")
         denied = None
         for key in (None, "incorrect-test-key", self.client, self.portal):
             code, headers, _ = self.request(origin, "/api/v1/admin/status", key)

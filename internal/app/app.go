@@ -191,6 +191,12 @@ func Run(ctx context.Context, args []string, build service.Build, d Dependencies
 		return 1
 	}
 	defer repo.Close()
+	oauthStore, oauthStoreAvailable := repo.(*sqlite.Repository)
+	if oauthStoreAvailable {
+		if err := service.ValidateOAuthCredentialNamespaces(ctx, startup, oauthStore, &c); err != nil {
+			return 1
+		}
+	}
 	authority := auth.NewWithConfiguration(current)
 	portal := service.NewPortal(authority, d.Random, d.Now)
 	if err = portal.ConfigureBrowser(ctx, startup, repo, string(c.Portal.Password)); err != nil {
@@ -242,6 +248,29 @@ func Run(ctx context.Context, args []string, build service.Build, d Dependencies
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
 	handler := &httpapi.Handler{Service: svc, Workers: service.NewWorkers(repo, authority, d.Random, d.Now), Broker: broker, Authority: authority, Exporter: store, Logger: logger, Redactor: redactor, ClientKeys: clientKeys, Random: d.Random, Now: d.Now, Failed: failed}
+	if oauthStoreAvailable {
+		handler.CheckOAuthCredential = func(ctx context.Context, value string) (bool, error) {
+			return service.OAuthCredentialCollision(ctx, oauthStore, value)
+		}
+	}
+	origin := c.MCPOAuth.Origin
+	if oauthStoreAvailable && clientKeys != nil {
+		// Retire previously linked credentials on observed key changes even
+		// while the OAuth routes and tool metadata are disabled.
+		oauth := service.NewOAuth(origin, oauthStore, clientKeys, d.Random)
+		if err := oauth.Observe(ctx, startup); err != nil {
+			startup.Error("oauth.failed", "phase", "startup", "cause", "key_reconciliation_failed")
+			return 1
+		}
+		handler.ObserveOAuthKeys = oauth.Observe
+		if origin != "" {
+			handler.EnableOAuth(origin, oauth)
+			startup.Info("oauth.configured", "issuer", origin, "audience", origin+"/mcp", "idle_hours", 720)
+		}
+	} else if origin != "" {
+		startup.Error("oauth.failed", "phase", "startup", "cause", "oauth_dependencies_unavailable")
+		return 1
+	}
 	handler.InitMCP()
 	handler.Portal = portal
 	handler.Assets = d.PortalAssets

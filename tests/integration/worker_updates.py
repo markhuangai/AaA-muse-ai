@@ -423,7 +423,7 @@ class Updates(WorkerSetup):
         self.args.image = self.releases["1.1.0"]["image"]
         incompatible, _, _ = self.launch(expect_startup=False)
         require(self.docker("wait", incompatible, timeout=30).stdout.strip() != "0" and
-                "schema_version_incompatible" in self.logs(incompatible), "schema-five broker accepted schema six")
+                "schema_version_incompatible" in self.logs(incompatible), "schema-five broker accepted the current schema")
         archived, old_origin = self.paired("1.1.0", primary=False, state_volume=self.volume("archived-schema-five"))
         queued = self.create(worker, "archived broker cannot commit a hook pull", tools=False)
         self.proxy.target = urllib.parse.urlsplit(old_origin)

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/markhuangai/AaA-muse-ai/internal/auth"
 	"github.com/markhuangai/AaA-muse-ai/internal/worker"
 )
 
@@ -379,7 +380,15 @@ type Receipt struct {
 	Result       json.RawMessage `json:"result"`
 }
 
+// OAuthAdmission is per attempt, never part of a request hash or a stored receipt.
+// Activity is provisional until the enclosing inference transaction commits.
+type OAuthAdmission struct {
+	Access   auth.OAuthAccess
+	Activity auth.OAuthActivity
+}
+
 type Ref struct {
+	OAuth                                    *OAuthAdmission `json:"-"`
 	WorkerID, ExperimentID, JobID, BaseJobID string
 	Principal, SubmissionID                  string
 	WorkerAuth                               string

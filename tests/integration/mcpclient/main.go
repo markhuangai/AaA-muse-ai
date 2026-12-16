@@ -18,6 +18,7 @@ import (
 )
 
 type input struct {
+	Protocol  string         `json:"protocol"`
 	Endpoint  string         `json:"endpoint"`
 	Cert      string         `json:"cert"`
 	Key       string         `json:"key"`
@@ -58,21 +59,32 @@ func run() (any, error) {
 		return nil, errors.New("invalid private TLS fixture")
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	client := mcp.NewClient(&mcp.Implementation{Name: "aaa-muse-media-integration", Version: "1"}, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 325*time.Second)
 	defer cancel()
 	authenticated := &authenticatedTransport{transport: transport, key: in.Key}
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint: in.Endpoint, HTTPClient: &http.Client{Transport: authenticated},
+		Endpoint: in.Endpoint, HTTPClient: &http.Client{
+			Transport: authenticated,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		MaxRetries: -1, DisableStandaloneSSE: true,
-	}, nil)
+	}, &mcp.ClientSessionOptions{ProtocolVersion: in.Protocol})
 	if err != nil {
 		return nil, err
 	}
 	defer session.Close()
 	var result any
 	if in.Tool == "" {
+		if in.Protocol == "2025-11-25" {
+			if err := session.Ping(ctx, nil); err != nil {
+				return nil, err
+			}
+		}
 		result, err = session.ListTools(ctx, nil)
 	} else {
 		result, err = session.CallTool(ctx, &mcp.CallToolParams{Name: in.Tool, Arguments: in.Arguments})
@@ -80,9 +92,10 @@ func run() (any, error) {
 	authenticated.mu.Lock()
 	defer authenticated.mu.Unlock()
 	return struct {
+		Protocol  string `json:"protocol"`
 		RequestID string `json:"request_id"`
 		Result    any    `json:"result"`
-	}{authenticated.requestID, result}, err
+	}{session.InitializeResult().ProtocolVersion, authenticated.requestID, result}, err
 }
 
 func main() {

@@ -21,6 +21,31 @@ import (
 	"github.com/markhuangai/AaA-muse-ai/internal/worker"
 )
 
+func TestOAuthRouteMethodsAndConnectionIdentity(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef"
+	for _, test := range []struct{ path, route, id, methods string }{
+		{"/oauth/authorize", oauthAuthorize, "", "GET, POST"},
+		{"/oauth/register", oauthRegister, "", "POST"},
+		{"/oauth/token", oauthToken, "", "POST"},
+		{"/oauth/revoke", oauthRevoke, "", "POST"},
+		{"/.well-known/oauth-authorization-server", oauthMetadata, "", "GET"},
+		{"/.well-known/oauth-protected-resource", oauthResourceRoot, "", "GET"},
+		{"/.well-known/oauth-protected-resource/mcp", oauthResource, "", "GET"},
+		{"/api/v1/portal/mcp-connections", oauthConnections, "", "GET"},
+		{"/api/v1/portal/mcp-connections/" + id + "/revoke", oauthDisconnect, id, "POST"},
+	} {
+		route, param := routeFor(test.path)
+		if route != test.route || param != test.id || routeAllowHeader(route) != test.methods {
+			t.Errorf("unexpected routing for %s: %s %s %s", test.path, route, param, routeAllowHeader(route))
+		}
+	}
+	for _, tail := range []string{"", "/revoke", id, id + "/revoke/", id + "/revoke/more", id + "0/revoke", id + "//revoke", "no/revoke"} {
+		if route, _ := routeFor(oauthConnections + "/" + tail); route == oauthDisconnect || route == oauthConnections {
+			t.Errorf("unexpected connection route for %q", tail)
+		}
+	}
+}
+
 type httpWorkerStore struct {
 	service.WorkerRepository
 	codes   map[[32]byte]worker.Enrollment

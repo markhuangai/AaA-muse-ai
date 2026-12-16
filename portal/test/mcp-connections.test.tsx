@@ -1,0 +1,183 @@
+import { afterEach, expect, test } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { APIError, BrowserAPI, type MCPConnection } from '../src/api';
+import { App } from '../src/app';
+import { PortalController } from '../src/controller';
+import { TestAPI, TestSystem, deferred, settle } from './helpers';
+
+const endpoint = 'https://broker.test:8443/mcp';
+const first: MCPConnection = {
+  id: '1'.repeat(32), owner: '<img src=x>', destination: 'https://chatgpt.com/connector_platform_oauth_redirect',
+  linked_at: '2026-11-12T00:00:00.123456Z', last_used_at: null, idle_expires_at: '2026-12-12T00:00:00.123456Z', status: 'active',
+};
+const second = { ...first, id: '2'.repeat(32), last_used_at: '2026-11-13T00:00:00Z', idle_expires_at: '2026-12-13T00:00:00Z' };
+const revoked: MCPConnection = { ...first, status: 'revoked' };
+const list = (...connections: MCPConnection[]) => ({ value: { endpoint, connections }, requestID: 'connections-read' });
+const restores: (() => void)[] = [];
+afterEach(() => { cleanup(); for (const restore of restores.splice(0)) restore(); });
+
+function fixture() {
+  for (const [method, open] of [['showModal', true], ['close', false]] as const) {
+    const original = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, method);
+    Object.defineProperty(HTMLDialogElement.prototype, method, { configurable: true, value: function(this: HTMLDialogElement) { this.open = open; } });
+    restores.push(() => { if (original) Object.defineProperty(HTMLDialogElement.prototype, method, original); else Reflect.deleteProperty(HTMLDialogElement.prototype, method); });
+  }
+  const system = new TestSystem(), api = new TestAPI(system);
+  const controller = new PortalController(api, system);
+  api.mcpConnections = async () => list(first, second);
+  restores.push(() => controller.dispose());
+  return { controller, api, system };
+}
+
+test('adapter uses only same-origin portal operations and rejects malformed snapshots, paths and acknowledgements', async () => {
+  const { value } = list(first, second);
+  let response = Response.json(value);
+  const calls: { path: string; options: RequestInit }[] = [];
+  const api = new BrowserAPI((async (path, options) => {
+    calls.push({ path: String(path), options: options! });
+    return response;
+  }) as typeof fetch);
+  const signal = new AbortController().signal;
+  expect((await api.mcpConnections('read-op', signal)).value).toEqual(value);
+  await expect(api.revokeConnection('../other', 'write-op', signal)).rejects.toMatchObject({ causeCode: 'invalid_connection_id' });
+  response = new Response(null, { status: 204, headers: { 'X-Request-Id': 'ack' } });
+  expect(await api.revokeConnection(first.id, 'write-op', signal)).toEqual({ requestID: 'ack' });
+  expect(calls.map(({ path, options }) => [path, options.method, new Headers(options.headers).get('X-Portal-Operation-Id')]))
+    .toEqual([['/api/v1/portal/mcp-connections', 'GET', 'read-op'], ['/api/v1/portal/mcp-connections/' + first.id + '/revoke', 'POST', 'write-op']]);
+  expect(calls.every(({ options }) => !options.body && options.credentials === 'same-origin' && options.redirect === 'error' &&
+    options.cache === 'no-store' && !new Headers(options.headers).has('Authorization'))).toBe(true);
+  response = Response.json({});
+  await expect(api.revokeConnection(first.id, 'write-op', signal)).rejects.toMatchObject({ causeCode: 'invalid_response' });
+  for (const data of [{ endpoint: '', connections: [first] }, { endpoint: 'http://broker.test/mcp', connections: [] },
+    list(first, first).value, list({ ...first, linked_at: 'bogus' }).value, list({ ...first, id: '/' }).value,
+    { endpoint, connections: [{ ...first, secret: 'not-for-the-browser' }] }, { endpoint, connections: [{ ...first, status: 'unknown' }] }]) {
+    response = Response.json(data);
+    await expect(api.mcpConnections('read-op', signal)).rejects.toMatchObject({ causeCode: 'invalid_response' });
+  }
+  response = Response.json({ endpoint: '', connections: [] });
+  expect((await api.mcpConnections('read-op', signal)).value.endpoint).toBe('');
+});
+
+test('loading, independent failure, safe correlation, empty and disabled states are distinct', async () => {
+  const { controller, api } = fixture();
+  const pending = deferred<ReturnType<typeof list>>();
+  api.mcpConnections = () => pending.promise;
+  await controller.login('password'); render(<App controller={controller} />);
+  expect(screen.getByText('Loading connections…')).toBeTruthy();
+  await act(async () => { pending.reject(new APIError('private', 503, 'read-failed')); await settle(); });
+  expect(screen.getByText(/Could not refresh connections/)).toBeTruthy();
+  expect(screen.getByText('read-failed')).toBeTruthy();
+  expect(screen.getByText('Current snapshot')).toBeTruthy();
+  expect(screen.queryByText('No connections yet.')).toBeNull();
+  expect(JSON.stringify(api.reports)).not.toContain('private');
+  expect(api.reports[0]).toMatchObject({ event: 'portal.state_stale', cause: 'service_unavailable', request_id: 'read-failed', last_good_at: null });
+  api.mcpConnections = async () => list();
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh connections' })); await settle(); });
+  expect(screen.getByText('No connections yet.')).toBeTruthy();
+  expect(screen.getByText(endpoint)).toBeTruthy();
+  api.mcpConnections = async () => ({ value: { endpoint: '', connections: [] }, requestID: 'disabled' });
+  await act(async () => { await controller.refreshConnections(); });
+  expect(screen.getByText(/OAuth linking is off/)).toBeTruthy();
+  expect(screen.queryByText(endpoint)).toBeNull();
+});
+
+test('real settings confirmation targets just one of two same-owner grants and fences an older in-flight read', async () => {
+  const { controller, api } = fixture();
+  const writes: string[] = [];
+  const pending = deferred<{ requestID: string }>(), old = deferred<ReturnType<typeof list>>();
+  api.revokeConnection = async id => { writes.push(id); return pending.promise; };
+  await controller.login('password'); render(<App controller={controller} />);
+  expect(screen.getAllByText(first.owner)).toHaveLength(2);
+  expect(document.querySelector('img')).toBeNull();
+  expect(screen.getByText('Never')).toBeTruthy();
+  expect(screen.getByText('2026-12-13 00:00:00 UTC')).toBeTruthy();
+  const begin = () => fireEvent.click(screen.getByRole('button', { name: 'Revoke connection ' + first.id }));
+  begin();
+  const dialog = within(screen.getByRole('dialog', { name: 'Revoke this connection?' }));
+  expect(dialog.getByText(first.id)).toBeTruthy();
+  expect(dialog.queryByText(second.id)).toBeNull();
+  fireEvent.click(dialog.getByText('Cancel'));
+  expect(writes).toEqual([]);
+  api.mcpConnections = () => old.promise;
+  act(() => { void controller.refreshConnections(); });
+  begin();
+  fireEvent.click(dialog.getByText('Confirm revocation'));
+  expect(screen.getByText('Revoking connection…')).toBeTruthy();
+  await controller.revokeConnection(second.id);
+  expect(writes).toEqual([first.id]);
+  api.mcpConnections = async () => list(revoked, second);
+  await act(async () => { pending.resolve({ requestID: 'commit' }); await settle(); old.resolve(list(first, second)); await settle(); });
+  expect(screen.getByText('Connection revoked.')).toBeTruthy();
+  expect(screen.getByText('Revoked')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Revoke connection ' + first.id })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Revoke connection ' + second.id })).toBeTruthy();
+});
+
+test('uncertain writes and failed reconciliation cannot be retried against stale data; rejected writes also refetch', async () => {
+  const { controller, api } = fixture();
+  let attempts = 0;
+  await controller.login('password');
+  api.revokeConnection = async () => { attempts++; throw new APIError('request_timeout'); };
+  api.mcpConnections = async () => { throw new Error('untrusted'); };
+  await controller.revokeConnection(first.id);
+  expect(controller.snapshot().revoke?.message).toContain('outcome unknown');
+  expect(controller.snapshot().mcp.stale).toBe(true);
+  await controller.revokeConnection(first.id);
+  expect(attempts).toBe(1);
+  api.mcpConnections = async () => list(revoked, second);
+  await controller.refreshConnections();
+  await controller.revokeConnection(first.id);
+  expect(attempts).toBe(1);
+  api.revokeConnection = async () => { throw new APIError('request_failed', 404, 'missing'); };
+  api.mcpConnections = async () => list(revoked, { ...second, status: 'expired' });
+  await controller.revokeConnection(second.id);
+  expect(controller.snapshot().revoke?.message).toContain('rejected');
+  expect(controller.snapshot().mcp.data?.connections[1].status).toBe('expired');
+});
+
+test('staleness dismisses confirmation, suspended timers do not authorize writes and a late response cannot follow navigation', async () => {
+  const { controller, system, api } = fixture();
+  await controller.login('password'); render(<App controller={controller} />);
+  const button = screen.getByRole('button', { name: 'Revoke connection ' + first.id }) as HTMLButtonElement;
+  fireEvent.click(button);
+  await act(async () => { await system.visibility(false); system.time += 60_001; await controller.revokeConnection(first.id); });
+  expect(button.disabled).toBe(true);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(controller.snapshot().revoke).toBeNull();
+  expect(screen.getByText(/Connections are out of date/)).toBeTruthy();
+  const delayed = deferred<ReturnType<typeof list>>();
+  api.mcpConnections = () => delayed.promise;
+  await act(async () => {
+    void controller.refreshConnections(); controller.navigate('workers');
+    api.mcpConnections = async () => list(second);
+    controller.navigate('settings'); await settle();
+    delayed.reject(new APIError('invalid_session', 401)); await settle();
+  });
+  expect(controller.snapshot().phase).toBe('authenticated');
+  expect(controller.snapshot().mcp.data).toEqual(list(second).value);
+});
+
+test('session loss clears connection data, and late writes cannot leak into a new session', async () => {
+  for (const path of ['list', 'revoke', 'late']) {
+    const { controller, api } = fixture();
+    await controller.login('password');
+    const denied = async () => { throw new APIError('invalid_session', 401, 'expired-session'); };
+    if (path === 'list') {
+      api.mcpConnections = denied; await controller.refreshConnections();
+    } else if (path === 'revoke') {
+      api.revokeConnection = denied; await controller.revokeConnection(first.id);
+    } else {
+      const late = deferred<{ requestID: string }>();
+      api.revokeConnection = () => late.promise;
+      const pending = controller.revokeConnection(first.id);
+      await controller.logout(); await controller.login('password');
+      late.resolve({ requestID: 'old-session' }); await pending;
+      expect(controller.snapshot().phase).toBe('authenticated');
+      expect(controller.snapshot().revoke).toBeNull();
+      continue;
+    }
+    expect(controller.snapshot().phase).toBe('login');
+    expect(controller.snapshot().mcp.data).toBeNull();
+    expect(controller.snapshot().requestID).toBe('expired-session');
+  }
+});
