@@ -6,6 +6,15 @@ import type { WorkerRemoteController } from './worker-remote-controller';
 
 const kinds = { doctor: 'Doctor', diagnostics_export: 'Diagnostics export', retry_update: 'Update retry' };
 const taskLimits = 'The Muse run can use its granted tools. Hook and cron changes, chat.send, and permission approvals require the main chat.';
+const blockers = new Map([
+  ['worker_has_held_work', 'A job or task still owns this worker. Wait for settlement.'],
+  ['pending_pull', 'The last work poll needs its original reply.'],
+  ['pending_claim', 'The local job has not settled.'],
+  ['pending_update', 'The current update must finish first.'],
+  ['state_unavailable', 'Local state could not be verified. Run Doctor.'],
+  ['mixed_broker_releases', 'The brokers must agree on a release.'],
+  ['release_digest_conflict', 'The brokers disagree on the archive digest.'],
+]);
 const promptLimit = 32 * 1024;
 const initialFilters = (): DiagnosticFilters => ({ decode: true });
 const emptyTask = () => ({ prompt: '', title: '', timeout: '300' });
@@ -15,6 +24,7 @@ interface ConfirmationState {
   description: string;
   label: string;
   opener: HTMLElement | null;
+  target?: string;
   invoke(): void;
 }
 
@@ -77,6 +87,8 @@ function RemoteOutput({ item, children }: { item: ControlItem; children?: ReactN
   const complete = object(item.result) && item.result.complete === true;
   return <div className="worker-remote-output">
     <div className="worker-remote-item-heading"><strong>{item.kind ? kinds[item.kind] : item.title || 'Background task'}</strong><span>{statusName(item)}</span></div>
+    <p className="field-note">Deadline {new Date(item.deadline_at).toUTCString()}</p>
+    {item.seen_at && <p className="field-note">Seen by worker {new Date(item.seen_at).toUTCString()}</p>}
     {item.reason && <p className="field-note">{item.reason_message || item.reason}</p>}
     {item.prompt && <><h4>Submitted prompt</h4><pre tabIndex={0} aria-label="Submitted prompt">{item.prompt}</pre></>}
     {diagnostics && item.result !== undefined && <p className="field-note">{truncated ? 'Truncated' : complete ? 'Complete' : 'Incomplete'}
@@ -107,6 +119,9 @@ function RemoteOutput({ item, children }: { item: ControlItem; children?: ReactN
 }
 
 function statusName(item: ControlItem) {
+  if (item.state === 'queued' && item.seen_at) return 'Seen by worker · waiting';
+  if (item.reason === 'deadline_exceeded') return item.remote_outcome === 'not_started' ? 'Expired before pickup' : 'Expired · outcome unknown';
+  if (item.kind === 'retry_update' && item.state === 'running') return 'Update offered · waiting for confirmation';
   const status = item.state[0].toUpperCase() + item.state.slice(1);
   return item.held && !['claimed', 'running'].includes(item.state) ? status + ' · awaiting settlement' : status;
 }
@@ -122,6 +137,8 @@ function RemoteList({ lane, items, detail, controller, disabled, askCancel, chil
         <strong>{item.kind ? kinds[item.kind] : item.title || 'Background task'}</strong>
         <span>{statusName(item)}</span>
         <time dateTime={item.created_at}>{new Date(item.created_at).toLocaleString()}</time>
+        {isActive(item) && <span>Deadline <time dateTime={item.deadline_at}>{new Date(item.deadline_at).toLocaleString()}</time></span>}
+        {item.state === 'queued' && item.reason && <span>{blockers.get(item.reason) ?? item.reason.replaceAll('_', ' ')}</span>}
       </button>
       {isActive(item) && ['queued', 'claimed', 'running'].includes(item.state) &&
         <button type="button" disabled={disabled} onClick={() => askCancel(item)}>Cancel {lane === 'ops' ? 'operation' : 'task'}</button>}
@@ -144,8 +161,12 @@ export function WorkerRemoteSections({ worker, controller, stale }: { worker: Wo
   const allowOps = !disabled && worker.worker_ops_ready;
   const allowTasks = !disabled && worker.agent_tasks_ready;
   const update = worker.worker_update;
-  const allowRetry = !disabled && (update?.state === 'failed' ||
-    (update?.state === 'deferred' && ['mixed_broker_releases', 'release_digest_conflict'].includes(update.reason ?? ''))) &&
+  const management = worker.management;
+  const recoveryPair = worker.worker_ops_ready ? undefined : management?.pair;
+  const target = [controller.session, worker.id, worker.worker_ops_ready, worker.required_version, update?.version, management?.pair.sha256].join('/');
+  const allowDoctor = !disabled && (worker.worker_ops_ready || !!management);
+  const allowRetry = !disabled && (worker.retry_ready ?? (update?.state === 'failed' ||
+    (update?.state === 'deferred' && ['mixed_broker_releases', 'release_digest_conflict'].includes(update.reason ?? '')))) &&
     !view.items.ops.some(item => item.kind === 'retry_update' && isActive(item));
   const validTask = byteCount > 0 && byteCount <= promptLimit && !task.prompt.includes('\0') &&
     Array.from(task.title).length <= 120 && !/\p{Cc}/u.test(task.title) && Number.isInteger(timeout) && timeout >= 30 && timeout <= 3600;
@@ -174,9 +195,10 @@ export function WorkerRemoteSections({ worker, controller, stale }: { worker: Wo
     event.preventDefault();
     if (!allowTasks || !validTask) return;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setConfirmation({ heading: 'Queue this background task?', description: taskLimits, label: 'Confirm task', opener, invoke: () => {
+    setConfirmation({ heading: 'Queue this background task?', description: recoveryPair ?
+      'Run only when idle on ' + recoveryPair.version + '. ' + taskLimits : taskLimits, target, label: 'Confirm task', opener, invoke: () => {
       go();
-      void controller.mutate('agent-tasks', { prompt: task.prompt, title: task.title || undefined, timeout_seconds: timeout })
+      void controller.mutate('agent-tasks', { prompt: task.prompt, title: task.title || undefined, timeout_seconds: timeout, installation: recoveryPair })
         .then(ok => { if (ok) setTask(emptyTask()); });
     } });
   }
@@ -192,13 +214,21 @@ export function WorkerRemoteSections({ worker, controller, stale }: { worker: Wo
   return <>
     <section className="data-panel worker-remote-panel"><h3>Worker operations</h3>
       <div className="worker-remote-actions">
-        <button type="button" disabled={!allowOps} onClick={() => void controller.mutate('ops', { kind: 'doctor' })}>Run doctor</button>
+        <button type="button" disabled={!allowDoctor} onClick={() => void controller.mutate('ops', { kind: 'doctor' })}>Run doctor</button>
         <button type="button" disabled={!allowRetry} onClick={() => void controller.mutate('ops', { kind: 'retry_update' })}>Retry update</button>
         <button type="button" disabled={view.loading || view.pending} onClick={() => void controller.refresh(true)}>{view.loading ? 'Refreshing…' : 'Refresh remote activity'}</button>
       </div>
       {view.message && <p className="field-note" role="status">{view.message}{view.requestID && <> Request <code>{view.requestID}</code>.</>}</p>}
       {view.stale && !view.loading && <p className="field-note">Refresh remote activity before making changes.</p>}
-      {!worker.worker_ops_ready && <p className="field-note">Doctor and diagnostics require the paired worker release.</p>}
+      {!management && worker.required_version && <p className="field-note">No management check received. Older workers need a successful idle upgrade first.</p>}
+      {management && <>
+        <p className="field-note">{Date.now() - Date.parse(management.checked_at) > 60_000 ?
+          'Management check overdue. Check the registered hook in the owning Muse chat. Requests can expire.' : 'Management reachable at the last check.'}</p>
+        {management.blocker && <p className="field-note">Waiting · {blockers.get(management.blocker) ?? management.blocker.replaceAll('_', ' ')}</p>}
+        {!view.items.ops.some(item => item.kind === 'doctor' && item.state === 'succeeded') && <p className="field-note">No report yet in recent activity.</p>}
+      </>}
+      {worker.retry_reason && worker.retry_reason !== 'worker_already_paired' && <p className="field-note">{worker.retry_reason.replaceAll('_', ' ')}</p>}
+      {!worker.worker_ops_ready && <p className="field-note">{management ? 'Full diagnostics require the paired release.' : 'Doctor and diagnostics require the paired worker release.'}</p>}
       <details className="worker-export"><summary>Export diagnostics</summary>
         <form className="worker-remote-form" onSubmit={submitDiagnostics}>
           <label>Operation ID<input value={filters.operation_id ?? ''} onChange={event => setFilters({ ...filters, operation_id: event.target.value })} /></label>
@@ -216,7 +246,7 @@ export function WorkerRemoteSections({ worker, controller, stale }: { worker: Wo
       </RemoteList>
     </section>
     <section className="data-panel worker-remote-panel"><h3>Background agent tasks</h3>
-      <p className="field-note">{worker.agent_tasks_ready ? 'Ready' : worker.prompt_contract === 'managed-hook-prompt-v2' ?
+      <p className="field-note">{worker.agent_tasks_ready ? (management ? 'Runs only when idle. The current worker version may differ from the broker.' : 'Ready') : worker.prompt_contract === 'managed-hook-prompt-v2' ?
         'Waiting for the paired release' : 'Hook prompt update required'}</p>
       {!worker.agent_tasks_ready && worker.prompt_contract !== 'managed-hook-prompt-v2' && <>
         <button type="button" onClick={() => { setPromptCopy(''); void controller.hookPrompt(); }}>Show hook upgrade prompt</button>
@@ -241,6 +271,6 @@ export function WorkerRemoteSections({ worker, controller, stale }: { worker: Wo
       <RemoteList lane="agent-tasks" items={view.items['agent-tasks']} detail={view.details['agent-tasks']} controller={controller} disabled={disabled}
         askCancel={item => askCancel('agent-tasks', item)} />
     </section>
-    {confirmation && <Confirmation state={confirmation} worker={worker} disabled={disabled || (confirmation.label === 'Confirm task' && !allowTasks)} close={go} />}
+    {confirmation && <Confirmation state={confirmation} worker={worker} disabled={disabled || (confirmation.label === 'Confirm task' && (!allowTasks || confirmation.target !== target))} close={go} />}
   </>;
 }

@@ -5,6 +5,7 @@ import type { CronUpdate } from './cron-update.js';
 import { Failure, cause, requireValue } from './errors.js';
 import { agentTasksHeader, hookInstallation, hookTaskCapability } from './hook-setup.js';
 import { HookOps, hookOpFile } from './hook-ops.js';
+import { pickupManagementTask } from './management.js';
 import { HookTasks, hookTaskFile } from './hook-task.js';
 import { encode, identifier, integer, object, text, type ObjectValue } from './json.js';
 import { prepareMedia } from './media.js';
@@ -51,6 +52,7 @@ export async function bootIdentity(pid: number): Promise<string> {
 }
 
 export class HookRunner {
+  pairedPoll = false;
   constructor(readonly claims: Cron, readonly updater: CronUpdate, readonly emit: EmitHook = emitHook, readonly boot = bootIdentity,
     readonly ops = new HookOps(claims.worker), readonly tasks = new HookTasks(claims.worker)) {}
 
@@ -61,6 +63,7 @@ export class HookRunner {
   private save(name: string, value: Record<string, unknown>) { return this.state.write(name, encode(value)); }
 
   async check(env: Record<string, string | undefined>): Promise<string> {
+    this.pairedPoll = false;
     const runtime = env.HATCH_HOOK_RUNTIME;
     requireValue(runtime, 'hook_runtime_required');
     const registration = await this.read(hookInstallation);
@@ -100,7 +103,9 @@ export class HookRunner {
           outcome: action.reason, duration_ms: this.state.sys.now() - started });
         return output;
       } catch (error) {
-        await this.save(tickHealthFile, { ...health, last_outcome: 'check_failed', cause: cause(error) });
+        await this.save(tickHealthFile, { ...health, last_outcome: 'check_failed', cause: cause(error),
+          ...(error instanceof Failure && typeof error.fields.stopped_operation === 'string' && { failed_phase: error.fields.stopped_operation }),
+          ...(error instanceof Failure && typeof error.fields.lock === 'string' && { failed_lock: error.fields.lock }) });
         throw error;
       }
     } finally { await release(); }
@@ -119,18 +124,21 @@ export class HookRunner {
     const capability = await hookTaskCapability(this.worker);
     const task = await this.read(hookTaskFile);
     if (task) {
-      await this.clearControlPull(task);
+      if (task.management) await this.state.remove('management-pickup.json');
+      else await this.clearControlPull(task);
       const saved = await this.read(tickFile) ?? {};
       const usage = await this.usage(saved, tick);
       if (usage) await this.save(tickFile, { ...saved, last_usage_at: usage.observed_at });
       return this.tasks.active(tick, capability, usage);
     }
     const saved = await this.read(tickFile) ?? {};
+    if (!saved.pending && await pickupManagementTask(this.tasks, tick, capability)) return this.tasks.active(tick, capability);
     const { pending, usage } = await this.pendingPull(saved, tick);
     const transport = await this.worker.load();
     const reply = await transport.request('/api/v1/worker/pull', 'POST', encode(pending), { ...pending, ...tick, pull_run_id: pending.checker_run_id,
       ...(usage ? { weekly_usage: usage } : {}) }, 1, 10_000,
     { ...await this.updater.contactHeaders(), ...weeklyUsageHeaders(usage), ...capability, 'X-Muse-Worker-Hook-Proof': '1' });
+    this.pairedPoll = reply.paired === true && !saved.pending;
     const offers = [reply.data.job ?? undefined, reply.data.update, reply.data.worker_op, reply.data.agent_task];
     requireValue(offers.filter(offer => offer !== undefined).length <= 1, 'invalid_hook_pull_offer');
     if (reply.data.worker_op !== undefined) {
@@ -327,13 +335,13 @@ export class HookRunner {
     });
     const id = identifier(claim.job_id);
     const transport = await this.worker.load();
-    const details = this.claims.correlation(claim);
+    const details = { ...this.claims.correlation(claim), worker_id: this.worker.config.worker_id };
     let reply;
     try {
       reply = await transport.request(`/api/v1/worker/jobs/${id}/start`, 'POST', encode({
         protocol_version: 1, claim_id: claim.claim_id, generation: claim.generation, launch_id: launch, native_job_id: claim.native_job_id,
         verification: { reference: claim.claim_id, native_job_id: claim.native_job_id, native_run_id: claim.native_run_id, status: 'running' },
-      }), details, 1);
+      }), { ...details, phase: 'start_exchange' }, 1);
     } catch (error) {
       if (terminalRefusal(error)) await this.state.withLock('cron', async () => {
         const active = await this.current(launch, runID);
@@ -345,12 +353,17 @@ export class HookRunner {
     const brief = validateJob(reply.data, identifier(this.worker.config.worker_id), id);
     requireValue(brief.lease_id === claim.claim_id && integer(brief.generation) === integer(claim.generation) &&
       brief.native_job_id === claim.native_job_id && brief.launch_id === launch && brief.state === 'claimed', 'work_start_response_mismatch', details);
-    await this.state.withLock('cron', async () => {
-      const active = await this.current(launch, runID);
-      requireValue(!active.failure && !active.brief, 'stale_hook_launch', details);
-      active.brief = brief;
-      await this.save(claimFile, active);
-    });
+    try {
+      await this.state.withLock('cron', async () => {
+        const active = await this.current(launch, runID);
+        requireValue(!active.failure && !active.brief, 'stale_hook_launch', details);
+        active.brief = brief;
+        await this.save(claimFile, active);
+      });
+    } catch (error) {
+      throw new Failure(cause(error), { ...details, request_id: reply.requestId, phase: 'save_brief',
+        ...(error instanceof Failure ? error.fields : {}) });
+    }
     await this.worker.logger.log('INFO', 'hook.work_started', { ...details, started_at: brief.started_at, request_id: reply.requestId });
     return brief.media ? { outcome: 'authorized', ...await prepareMedia(this.worker, transport, brief) } :
       { outcome: 'authorized', job_id: id, operation_id: claim.operation_id, context: brief.context };

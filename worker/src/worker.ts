@@ -48,7 +48,7 @@ export class Worker {
     if (enrolled) requireValue(workerCredential.test(this.credential), 'worker_not_enrolled');
     let digest: string | undefined;
     if (this.managedHook) {
-      const installed = await this.readRecord(this.state, 'installation.json');
+      const installed = initialDigest ? undefined : await this.readRecord(this.state, 'installation.json');
       const pin = initialDigest ?? installed?.package_sha256;
       requireValue(typeof pin === 'string' && archiveDigest.test(pin), 'worker_archive_digest_required');
       digest = pin;

@@ -11,6 +11,7 @@ import { presenceTimeoutMs, type Network } from './transport.js';
 import { captureBootstrap, installationIO, type InstallationIO } from './install-io.js';
 import { Cron } from './cron.js';
 import { CronUpdate } from './cron-update.js';
+import { checkManagement, promoteManagement, managementCaptureLimit } from './management.js';
 import { HookRunner, type EmitHook } from './hook.js';
 import { HookSetup, hookTimeoutSeconds, pollSeconds, watchdogEvery } from './hook-setup.js';
 import { HookWatchdog } from './hook-watchdog.js';
@@ -18,7 +19,7 @@ import { preflightLegacyUpdate } from './update-archive.js';
 
 import { VERSION } from './version.js';
 export { VERSION } from './version.js';
-const help = 'aaa-muse-worker setup --origin HTTPS_ORIGIN --code-stdin --install-dir ABSOLUTE_PATH --setup-id ID --archive-digest SHA256 | hook-describe --goal-id ID | hook-upgrade-describe --worker-id ID --goal-id ID | hook-authorize-registration --input FILE|- | hook-confirm --input FILE|- | hook-check | hook-start --launch-id ID --run-id ID | hook-abort --launch-id ID --run-id ID --reason REASON | hook-task-start --launch-id ID --run-id ID | hook-task-finish --task-id ID --input FILE|- | hook-task-abort --launch-id ID --run-id ID --reason REASON [--summary TEXT] | watchdog-check | cron-producer-intent --launch-id ID | status | doctor | media-finish --job-id ID | decision-submit --job-id ID --input FILE|- | diagnostics-export [--operation-id ID] [--request-id ID] [--since RFC3339] [--until RFC3339] [--decode]\nCommon: --state-dir ABSOLUTE_PATH, --help, --version\n';
+const help = 'aaa-muse-worker setup --origin HTTPS_ORIGIN --code-stdin --install-dir ABSOLUTE_PATH --setup-id ID --archive-digest SHA256 | hook-describe --goal-id ID | hook-upgrade-describe --worker-id ID --goal-id ID | hook-authorize-registration --input FILE|- | hook-confirm --input FILE|- | hook-check | hook-start --launch-id ID --run-id ID | hook-abort --launch-id ID --run-id ID --reason REASON | hook-task-start --launch-id ID --run-id ID | hook-task-finish --task-id ID --input FILE|- | hook-task-abort --launch-id ID --run-id ID --reason REASON [--summary TEXT] | watchdog-check | cron-producer-intent --launch-id ID | status | doctor | media-finish --job-id ID | decision-submit --job-id ID --input FILE|- | diagnostics-export [--management] [--operation-id ID] [--request-id ID] [--since RFC3339] [--until RFC3339] [--decode]\nCommon: --state-dir ABSOLUTE_PATH, --help, --version\n';
 export interface Adapters {
   files: Files;
   system: System;
@@ -42,8 +43,8 @@ export function argumentsFor(args: string[]): { command: string; flags: Record<s
   const allowed: Record<string, string[]> = {
     configure: ['origin'], enroll: ['code-stdin', 'archive-digest'], status: [], doctor: [], 'media-finish': ['job-id'],
     setup: ['origin', 'code-stdin', 'install-dir', 'setup-id', 'bootstrap', 'archive-digest'],
-    'decision-submit': ['job-id', 'input'], 'diagnostics-export': ['operation-id', 'request-id', 'since', 'until', 'decode'],
-    'hook-describe': ['goal-id'], 'hook-authorize-registration': ['input'], 'hook-confirm': ['input'], 'hook-check': [],
+    'decision-submit': ['job-id', 'input'], 'diagnostics-export': ['management', 'operation-id', 'request-id', 'since', 'until', 'decode'],
+    'hook-describe': ['goal-id'], 'hook-authorize-registration': ['input'], 'hook-confirm': ['input'], 'hook-check': [], 'management-check': ['archive-digest'],
     'hook-upgrade-describe': ['worker-id', 'goal-id'],
     'hook-task-start': ['launch-id', 'run-id'], 'hook-task-finish': ['task-id', 'input'],
     'hook-task-abort': ['launch-id', 'run-id', 'reason', 'summary'],
@@ -56,7 +57,7 @@ export function argumentsFor(args: string[]): { command: string; flags: Record<s
     requireValue(args[i].startsWith('--'), 'unsupported_argument');
     const key = args[i].slice(2);
     requireValue(['state-dir', 'help', 'version', ...(allowed[command] ?? [])].includes(key) && !Object.hasOwn(flags, key), 'unsupported_or_duplicate_option');
-    if (['help', 'version', 'code-stdin', 'decode'].includes(key)) flags[key] = true;
+    if (['help', 'version', 'code-stdin', 'decode', 'management'].includes(key)) flags[key] = true;
     else { requireValue(args[i + 1] !== undefined && !args[i + 1].startsWith('--'), 'option_value_required'); flags[key] = args[++i]; }
   }
   return { command, flags };
@@ -89,9 +90,14 @@ export async function execute(args: string[], io: Adapters): Promise<number> {
     const path = flags['state-dir'] as string | undefined ?? join(xdg || join(io.home(), '.local', 'state'), 'aaa-muse-worker-hook-v1');
     const state = new State(path, io.files, io.system);
     await state.ensure();
+    if (command === 'management-check') {
+      requireValue(typeof flags['archive-digest'] === 'string', 'worker_archive_digest_required');
+      await checkManagement(state, io, flags['archive-digest']);
+      return 0;
+    }
     const metadata = await io.metadata();
-    const logs = await state.child('diagnostics');
-    logger = new Logger(state, new Capture(logs), io.stderr, { package_version: VERSION, node_version: io.nodeVersion, protocol_version: 1, command, command_id: io.system.uuid(), ...metadata, setup_id: flags['setup-id'] as string, operation_id: flags['setup-id'] as string, effective_settings: { request_timeout_ms: 10_000, request_attempts: 3, presence_timeout_ms: presenceTimeoutMs, presence_attempts: 1, capture_level: 'DEBUG', runtime_level: 'INFO', retention_days: 7, capture_max_bytes: 128 * 1024 * 1024, max_body_bytes: 1024 * 1024 } });
+    const logs = await state.child(flags.management ? 'management' : 'diagnostics');
+    logger = new Logger(state, new Capture(logs, flags.management ? managementCaptureLimit : 128 * 1024 * 1024 - managementCaptureLimit), io.stderr, { package_version: VERSION, node_version: io.nodeVersion, protocol_version: 1, command, command_id: io.system.uuid(), ...metadata, setup_id: flags['setup-id'] as string, operation_id: flags['setup-id'] as string, effective_settings: { request_timeout_ms: 10_000, request_attempts: 3, presence_timeout_ms: presenceTimeoutMs, presence_attempts: 1, capture_level: 'DEBUG', runtime_level: 'INFO', retention_days: 7, capture_max_bytes: 128 * 1024 * 1024 - managementCaptureLimit, max_body_bytes: 1024 * 1024 } });
     if (command === 'setup' && typeof flags.bootstrap === 'string') {
       requireValue(typeof flags['setup-id'] === 'string', 'setup_id_required');
       await captureBootstrap(logger, flags['setup-id'], await io.input(flags.bootstrap));
@@ -132,9 +138,12 @@ export async function execute(args: string[], io: Adapters): Promise<number> {
         result = command === 'hook-confirm' ? await hookSetup.confirm(raw) : await hookSetup.authorizeRegistration(raw);
         break;
       }
-      case 'hook-check':
-        io.stdout(await hook.check(io.env));
+      case 'hook-check': {
+        const output = await hook.check(io.env);
+        if (hook.pairedPoll) await promoteManagement(state, io, setup);
+        io.stdout(output);
         return 0;
+      }
       case 'hook-start':
         requireValue(typeof flags['run-id'] === 'string', 'hook_run_id_required');
         result = await hook.start(identifier(flags['launch-id'] as string), flags['run-id']);

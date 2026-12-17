@@ -67,6 +67,9 @@ func adminWorkerControlRoute(parts []string) string {
 }
 
 func workerControlRoute(path string) (string, string) {
+	if tail, ok := strings.CutPrefix(path, managementPrefix); ok {
+		path = workerPrefix + tail
+	}
 	tail, ok := strings.CutPrefix(path, workerPrefix)
 	if !ok {
 		return "", ""

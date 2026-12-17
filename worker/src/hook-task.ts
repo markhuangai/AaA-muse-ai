@@ -1,5 +1,6 @@
 import { iso, time } from './cron.js';
 import { Failure, requireValue } from './errors.js';
+import { agentTasksHeader, hookTaskCapability } from './hook-setup.js';
 import { controlContext, controlGrant, terminalControl } from './hook-ops.js';
 import type { Action, Tick } from './hook.js';
 import { encode, identifier, integer, object, parse, text, type ObjectValue, type Value } from './json.js';
@@ -20,12 +21,13 @@ export class HookTasks {
     await this.state.withLock('cron', async () => {
       requireValue(!await this.read(), 'pull_grant_conflict');
       await this.save({ ...task, launch_id: this.state.sys.uuid(), checker_job_id: pull.checker_job_id,
+        ...(pull.management && { management: true, pickup_id: pull.submission_id }),
         wake_invocation_id: pull.checker_run_id, pull_occurrence: pull.checker_run_id, pull_sequence: pull.sequence });
     });
   }
 
   private route(task: ObjectValue, action: string) {
-    return `/api/v1/worker/agent-tasks/${identifier(task.id)}/${action}`;
+    return `/api/v1/worker/${task.management ? 'management/v1/' : ''}agent-tasks/${identifier(task.id)}/${action}`;
   }
 
   private fields(task: ObjectValue) {
@@ -121,6 +123,12 @@ export class HookTasks {
     if (this.state.sys.now() >= time(task.deadline_at)) {
       await this.markUnstarted(task);
       return await this.settle(task);
+    }
+    if (task.management) {
+      requireValue((await hookTaskCapability(this.worker))[agentTasksHeader] === '1' &&
+        !(await this.worker.readRecord(this.state, 'cron-claim.json')) && !(await this.worker.readRecord(this.state, 'hook-op.json')) &&
+        !(await this.worker.readRecord(this.state, 'cron-update.json')) && !(await this.worker.readRecord(this.state, 'cron-tick.json'))?.pending,
+      'management_pickup_uncertain');
     }
     task.wake_attempted_at = iso(this.state.sys.now());
     await this.save(task);

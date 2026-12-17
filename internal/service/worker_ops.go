@@ -158,7 +158,7 @@ func (b *Broker) SubmitWorkerOp(ctx context.Context, logger *slog.Logger, build 
 			if err := admitUpdateRetry(build, state); err != nil {
 				return nil, err
 			}
-		} else if state.Contact.Version != "" && !build.Paired(state.Contact.Contact) {
+		} else if !(input.Kind == worker.Doctor && state.Management != nil) && state.Contact.Version != "" && !build.Paired(state.Contact.Contact) {
 			return nil, inference.Reject("worker_update_required", 409, "expected_version", build.Version, "observed_version", state.Contact.Version)
 		}
 		if state.Queued >= 8 {
@@ -166,7 +166,15 @@ func (b *Broker) SubmitWorkerOp(ctx context.Context, logger *slog.Logger, build 
 		}
 		item, err := b.makeControl(workerID, state.Now, duration)
 		item.Kind = input.Kind
+		item.RequestID = input.SubmissionID
 		record.ControlItem, record.Params = item, input.Params
+		if input.Kind == worker.Doctor && state.Management != nil {
+			record.Management = true
+		}
+		if input.Kind == worker.RetryUpdate {
+			target := build.UpdateTarget()
+			record.Pair = worker.Contact{Version: target.Version, Digest: target.SHA256, Contract: target.Contract}
+		}
 		return record.Summary(), err
 	})
 	return result, err
@@ -198,6 +206,7 @@ func (b *Broker) CancelWorkerControl(ctx context.Context, logger *slog.Logger, l
 		if !record.Active() {
 			return nil, inference.Reject(lane+"_already_terminal", 409, "observed_state", record.State)
 		}
+		record.CancelID = input.SubmissionID
 		record.Interrupt("cancelled", "cancelled_by_operator", state.Now)
 		return record.Summary(), nil
 	})
@@ -262,7 +271,11 @@ func (b *Broker) CompleteWorkerOp(ctx context.Context, logger *slog.Logger, cred
 		return nil, "", err
 	}
 	return b.changeWorkerControl(ctx, logger, ref, "completed", input, func(record *worker.ControlRecord, state worker.ControlAdmission) (any, error) {
-		if !record.ClaimMatches(input.ClaimID, input.Generation) {
+		if record.Management {
+			if record.Kind != worker.Doctor || record.State != "claimed" || record.Claim == nil || record.Claim.ClaimID != input.ClaimID || record.Claim.Generation != input.Generation {
+				return nil, inference.Reject("stale_assignment", 409)
+			}
+		} else if !record.ClaimMatches(input.ClaimID, input.Generation) {
 			return nil, inference.Reject("stale_assignment", 409)
 		}
 		limit := worker.MaxWorkerOpResult

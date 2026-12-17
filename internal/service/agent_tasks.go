@@ -29,7 +29,12 @@ func (b *Broker) SubmitAgentTask(ctx context.Context, logger *slog.Logger, build
 		if state.Capability == nil || !state.Capability.AgentTasks {
 			return nil, inference.Reject("worker_agent_tasks_unsupported", 409, "agent_tasks_supported", false)
 		}
-		if state.Contact.Version != "" && !build.Paired(state.Contact.Contact) {
+		if input.Installation != nil {
+			if state.Management == nil || !state.Management.Tasks || *input.Installation != state.Management.Pair || state.Contact.Contact != *input.Installation {
+				return nil, inference.Reject("management_installation_changed", 409)
+			}
+			record.Pair, record.Checker = *input.Installation, state.Management.Hook
+		} else if state.Contact.Version != "" && !build.Paired(state.Contact.Contact) {
 			return nil, inference.Reject("worker_update_required", 409, "agent_tasks_supported", true,
 				"prompt_contract", state.Capability.PromptContract, "expected_version", build.Version, "observed_version", state.Contact.Version)
 		}
@@ -38,7 +43,9 @@ func (b *Broker) SubmitAgentTask(ctx context.Context, logger *slog.Logger, build
 		}
 		item, err := b.makeControl(workerID, state.Now, duration)
 		item.Title, item.Prompt = input.Title, input.Prompt
+		item.RequestID = input.SubmissionID
 		record.ControlItem = item
+		record.Management = input.Installation != nil
 		return record.Summary(), err
 	})
 	return result, err

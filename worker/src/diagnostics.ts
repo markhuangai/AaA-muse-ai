@@ -255,8 +255,14 @@ export class Logger {
     const event = object(this.redactor.value(parse(encode({ time: new Date(this.state.sys.now()).toISOString(), level, msg, instance_id: this.instance, ...this.base, ...fields }))));
     try { await this.capture.write(event); }
     catch (error) {
-      this.stderr(encode({ time: event.time, level: 'ERROR', msg: 'worker.capture_failed', cause: cause(error), stopped_operation: msg }) + '\n');
-      throw new Failure('diagnostics_unavailable', {}, false);
+      const { command, worker_id, operation_id, job_id, claim_id, generation, launch_id, request_id } = event;
+      const fields = error instanceof Failure ? error.fields : {};
+      const failure = { command, worker_id, operation_id, job_id, claim_id, generation, launch_id, request_id,
+        phase: 'capture', stopped_operation: msg, cause: cause(error),
+        lock: typeof fields.lock === 'string' ? fields.lock : undefined,
+        wait_budget_ms: typeof fields.wait_budget_ms === 'number' ? fields.wait_budget_ms : undefined };
+      this.stderr(encode({ time: event.time, level: 'ERROR', msg: 'worker.capture_failed', ...failure }) + '\n');
+      throw new Failure('diagnostics_unavailable', failure, false);
     }
     if (level !== 'DEBUG') this.stderr(encode(event) + '\n');
   }

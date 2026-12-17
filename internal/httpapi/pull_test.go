@@ -22,6 +22,7 @@ import (
 	"github.com/markhuangai/AaA-muse-ai/internal/media"
 	"github.com/markhuangai/AaA-muse-ai/internal/service"
 	"github.com/markhuangai/AaA-muse-ai/internal/sqlite"
+	"github.com/markhuangai/AaA-muse-ai/internal/worker"
 )
 
 const testManagementKey = "admin-private-sentinel"
@@ -733,7 +734,8 @@ func TestNativeSweepExpiresQueueAndReleasesUntouchedPinAcrossBrokers(t *testing.
 	clock := func() time.Time { return now }
 	path := filepath.Join(root, "broker.sqlite3")
 	first, second := pullHTTPClock(t, path, clock), pullHTTPClock(t, path, clock)
-	pinnedKey, nextKey := enrollNative(t, first), enrollNative(t, second)
+	pinnedKey, pinnedID := controlWorker(t, first)
+	nextKey := enrollNative(t, second)
 	client := "client-a"
 	firstMessage := inference.Item{Type: "message", Role: "user", Text: "previous question"}
 	previousAnswer := inference.Item{Type: "final", Text: "previous answer"}
@@ -743,7 +745,7 @@ func TestNativeSweepExpiresQueueAndReleasesUntouchedPinAcrossBrokers(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	tick := inference.Pull{Version: 1, Sequence: 1, Checker: "checker-a", Occurrence: "tick-a", ScheduledAt: now, EnteredAt: now}
+	tick := inference.Pull{Version: 1, Sequence: 1, Checker: "aaa-muse-worker-" + pinnedID, Occurrence: "tick-a", ScheduledAt: now, EnteredAt: now}
 	var pull inference.PullResult
 	nativeResponse(t, nativePost(first, "/api/v1/worker/pull", pinnedKey, tick), 200, &pull)
 	if pull.Job == nil || pull.Job.OperationID != previous.ID {
@@ -793,6 +795,7 @@ func TestNativeSweepExpiresQueueAndReleasesUntouchedPinAcrossBrokers(t *testing.
 		Version: 1, ClaimID: busy.ClaimID, Generation: busy.Generation, Checker: tick.Checker, Occurrence: "fresh-busy-check", ScheduledAt: now,
 	}), 200, nil)
 	now = now.Add(time.Minute)
+	controlExchange(t, second, "POST", managementCheck, pinnedKey, worker.ManagementCheck{Version: 1, Sequence: 1, Invocation: "offline-check", Blocker: "pending_claim"}, map[string]string{"X-Muse-Management-Hook": tick.Checker}, 200, nil)
 	var evidence bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&evidence, nil))
 	if err = second.Broker.Sweep(t.Context(), logger); err != nil {

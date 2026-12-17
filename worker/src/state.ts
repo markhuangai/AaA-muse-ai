@@ -113,7 +113,8 @@ export class State {
   async lock(name: string, wait = true): Promise<() => Promise<void>> {
     const path = this.path(`${name}.lock`);
     const token = this.sys.uuid();
-    const deadline = this.sys.now() + (wait ? 10_000 : 0);
+    const waitBudget = wait ? 10_000 : 0;
+    const deadline = this.sys.now() + waitBudget;
     for (;;) {
       await this.check(this.root, true);
       try {
@@ -151,7 +152,7 @@ export class State {
           continue;
         }
       }
-      if (this.sys.now() >= deadline) throw new Failure(wait ? 'state_lock_timeout' : 'subscriber_already_running', { lock: name });
+      if (this.sys.now() >= deadline) throw new Failure(wait ? 'state_lock_timeout' : 'subscriber_already_running', { lock: name, wait_budget_ms: waitBudget });
       await this.sys.wait(20);
     }
   }

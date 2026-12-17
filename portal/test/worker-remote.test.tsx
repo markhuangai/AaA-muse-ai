@@ -46,6 +46,7 @@ test('polls only during active work and fences old selections and unconfirmed wr
   let selectedItems: unknown[] = [item];
   let deny = false;
   let drop = false;
+  let lostSubmission = '';
   let started = false;
   const delayed = deferred<Response>();
   const system = new TestSystem();
@@ -54,7 +55,10 @@ test('polls only during active work and fences old selections and unconfirmed wr
     if (deny) return response({ error: 'unauthorized' }, 401);
     if (init?.method === 'POST') {
       writes++;
-      if (drop) throw new Error('lost reply');
+      if (drop) {
+        lostSubmission = JSON.parse(String(init.body)).submission_id;
+        throw new Error('lost reply');
+      }
       if (String(input).endsWith('/cancel')) return response({ ...item, state: 'cancelled' });
       return response(item, 202);
     }
@@ -91,6 +95,12 @@ test('polls only during active work and fences old selections and unconfirmed wr
   expect(controller.snapshot().uncertain).toBe(true);
   expect(await controller.mutate('agent-tasks', { prompt: 'controlled' })).toBe(false);
   expect(writes).toBe(1);
+  await controller.refresh(true);
+  expect(controller.snapshot().uncertain).toBe(true);
+  expect(await controller.mutate('agent-tasks', { prompt: 'controlled' })).toBe(false);
+  expect(writes).toBe(1);
+  expect(lostSubmission).toBeTruthy();
+  selectedItems = [{ ...item, submission_id: lostSubmission }];
   await controller.refresh(true);
   expect(controller.snapshot().uncertain).toBe(false);
   drop = false;
@@ -148,7 +158,9 @@ test('names the target in the confirmation and displays task output as text', as
   const controller = new WorkerRemoteController(api.workerRemote, system, new Reports(new TestAPI(system)), () => true, () => true, vi.fn());
   controller.select(workerID);
   await settle();
-  const mounted = render(<WorkerRemoteSections controller={controller} worker={worker} stale={false} />);
+  const handover = { ...worker, required_version: '1.2.0', management: { pair: { version: '1.1.0', sha256: 'a'.repeat(64), contract: 'managed-hook-v1' },
+    checked_at: created, hook_id: 'aaa-muse-worker-' + workerID, agent_tasks: false } };
+  const mounted = render(<WorkerRemoteSections controller={controller} worker={handover} stale={false} />);
   try {
     fireEvent.change(screen.getByLabelText('Task prompt'), { target: { value: 'Inspect the fixture' } });
     fireEvent.click(screen.getByRole('button', { name: 'Review task' }));
@@ -156,7 +168,13 @@ test('names the target in the confirmation and displays task output as text', as
     expect(within(confirmation).getByText(workerID)).toBeTruthy();
     expect(within(confirmation).getByText(/permission approvals/)).toBeTruthy();
     expect(document.activeElement).toBe(within(confirmation).getByRole('button', { name: 'Cancel' }));
+    mounted.rerender(<WorkerRemoteSections controller={controller} worker={{ ...worker, required_version: '1.3.0' }} stale={false} />);
     fireEvent.click(within(confirmation).getByRole('button', { name: 'Confirm task' }));
+    expect(posts).toHaveLength(0);
+    fireEvent.click(within(confirmation).getByRole('button', { name: 'Cancel' }));
+    mounted.rerender(<WorkerRemoteSections controller={controller} worker={handover} stale={false} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Review task' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirm task' }));
     await act(settle);
     expect(posts).toEqual([{ prompt: 'Inspect the fixture', timeout_seconds: 300, protocol_version: 1, submission_id: expect.any(String) }]);
     fireEvent.click(screen.getByRole('button', { name: /Inspect fixture/ }));

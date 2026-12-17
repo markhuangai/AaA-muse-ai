@@ -190,7 +190,7 @@ async function remoteActions(page, enrolled, width) {
     const moment = new Date(Date.now() + sequence * 1000).toISOString();
     const result = await control('/api/v1/worker/hook/pull', { key: enrolled.credential, workerVersion: fixture.pin.version, method: 'POST',
       workerHeaders: { 'X-Muse-Worker-Hook-Proof': '1', 'X-Muse-Worker-Agent-Tasks': '1' },
-      body: { protocol_version: 1, sequence, checker_job_id: 'browser-task-hook', checker_run_id: 'browser-task-' + sequence,
+      body: { protocol_version: 1, sequence, checker_job_id: 'aaa-muse-worker-' + worker.id, checker_run_id: 'browser-task-' + sequence,
         scheduled_at: moment, entered_at: moment, media_jobs: false, prompt_wav: false } });
     expect(result.response.status).toBe(200);
     return result.data;
@@ -210,18 +210,42 @@ async function remoteActions(page, enrolled, width) {
   await expect(drawer).toBeVisible();
   await expect(review).toBeFocused();
   await review.click();
-  const pending = page.waitForResponse(response => new URL(response.url()).pathname === path + '/agent-tasks' && response.request().method() === 'POST');
+  const taskURL = '**' + path + '/agent-tasks';
+  const refreshRemote = drawer.getByRole('button', { name: 'Refresh remote activity' });
+  let task, posts = 0;
+  const lostTask = async route => {
+    const reply = await route.fetch();
+    if (route.request().method() === 'POST') {
+      posts++;
+      expect(reply.status()).toBe(202);
+      task = await reply.json();
+      return route.abort('failed');
+    }
+    const data = await reply.json();
+    const unrelated = { ...task, id: 'b'.repeat(32), submission_id: 'unrelated', state: 'completed' };
+    return route.fulfill({ response: reply, json: { ...data, items: [unrelated] } });
+  };
+  await page.route(taskURL, lostTask);
   await dialog.getByRole('button', { name: 'Confirm task' }).click();
-  const submission = await pending;
-  expect(submission.status()).toBe(202);
-  const task = await submission.json();
+  await expect(drawer.getByText(/broker response was unconfirmed/)).toBeVisible();
+  await expect(review).toBeDisabled();
+  await refreshRemote.click();
+  await expect(drawer.getByText(/Outcome unknown/)).toBeVisible();
+  await expect(review).toBeDisabled();
+  await page.unroute(taskURL, lostTask);
+  const listed = page.waitForResponse(response => new URL(response.url()).pathname === path + '/agent-tasks' && response.request().method() === 'GET');
+  await refreshRemote.click();
+  await expect(review).toBeEnabled();
+  expect((await (await listed).json()).items.filter(entry => entry.submission_id === task.submission_id)).toHaveLength(1);
+  expect(posts).toBe(1);
   const picked = await pull(2);
   expect(picked.agent_task.id).toBe(task.id);
+  expect((await pull(3)).agent_task).toBeFalsy();
   const taskPath = '/api/v1/worker/hook/agent-tasks/' + task.id;
   const identity = { protocol_version: 1, claim_id: picked.agent_task.claim_id, generation: picked.agent_task.generation, launch_id: 'browser-task-launch' };
   const exchange = (suffix, body) => control(taskPath + '/' + suffix, { key: enrolled.credential, workerVersion: fixture.pin.version, method: 'POST', body });
-  const authorized = await exchange('start', { ...identity, native_job_id: 'browser-task-hook',
-    verification: { reference: identity.claim_id, native_job_id: 'browser-task-hook', native_run_id: 'event-hook-browser-task-2', status: 'running' } });
+  const authorized = await exchange('start', { ...identity, native_job_id: 'aaa-muse-worker-' + worker.id,
+    verification: { reference: identity.claim_id, native_job_id: 'aaa-muse-worker-' + worker.id, native_run_id: 'event-hook-browser-task-2', status: 'running' } });
   expect(authorized.response.status).toBe(200);
   expect(authorized.data.prompt).toContain('without HTML');
   const literal = '<img src=x onerror=alert(1)>';
@@ -229,14 +253,96 @@ async function remoteActions(page, enrolled, width) {
   expect(result.response.status).toBe(200);
   expect(result.data.held).toBe(true);
   const settled = await exchange('interrupt', { ...identity, submission_id: 'browser-task-settlement', reason: 'execution_confirmed_stopped',
-    native_job_id: 'browser-task-hook', native_run_id: 'event-hook-browser-task-2', verified_start: true });
+    native_job_id: 'aaa-muse-worker-' + worker.id, native_run_id: 'event-hook-browser-task-2', verified_start: true });
   expect(settled.response.status).toBe(200);
   await expect(tasks.getByRole('button', { name: /Background task.*Completed/ })).toBeVisible({ timeout: 9000 });
   await tasks.getByRole('button', { name: /Background task.*Completed/ }).click();
   await expect(tasks.getByLabel('Worker output')).toHaveText(literal);
   expect(await tasks.locator('img').count()).toBe(0);
+  await expect(drawer.getByText(/No management check received/)).toBeVisible();
+  const check = await control('/api/v1/worker/hook/management/v1/check', {
+    key: enrolled.credential, workerVersion: fixture.pin.version, method: 'POST',
+    workerHeaders: { 'X-Muse-Management-Hook': 'aaa-muse-worker-' + worker.id },
+    body: { protocol_version: 1, sequence: 1, invocation_id: 'browser-check', agent_tasks: true, blocker: 'pending_pull' },
+  });
+  expect(check.response.status).toBe(200);
+  await drawer.getByRole('button', { name: 'Refresh workers' }).click();
+  await expect(drawer.getByText('Management reachable at the last check.')).toBeVisible();
+  await expect(drawer.getByText('No report yet in recent activity.')).toBeVisible();
+  await expect(drawer.getByRole('button', { name: 'Run doctor' })).toBeEnabled();
+  let accepted;
+  const dropDoctor = async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    const reply = await route.fetch();
+    expect(reply.status()).toBe(202);
+    accepted = await reply.json();
+    await route.abort('failed');
+  };
+  await page.route('**' + path + '/ops', dropDoctor);
+  const doctor = drawer.getByRole('button', { name: 'Run doctor' });
+  await doctor.click();
+  await expect(drawer.getByText(/broker response was unconfirmed/)).toBeVisible();
+  await page.unroute('**' + path + '/ops', dropDoctor);
+  await expect(doctor).toBeDisabled();
+  const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === path + '/ops' && response.request().method() === 'GET');
+  await drawer.getByRole('button', { name: 'Refresh remote activity' }).click();
+  await expect(doctor).toBeEnabled();
+  const history = await (await refreshed).json();
+  expect(history.items.filter(entry => entry.submission_id === accepted.submission_id)).toHaveLength(1);
+  await recoveryDrawer(page, drawer, tasks, worker, accepted, path);
   await screenshot(page, 'remote', width);
   passed('portal.worker_remote_task', { width, same_origin: true, verified_target: true, plain_text_output: true });
+}
+
+async function recoveryDrawer(page, drawer, tasks, worker, accepted, path) {
+  const workersURL = '**/api/v1/admin/workers';
+  const opsURL = '**' + path + '/ops';
+  const refresh = drawer.getByRole('button', { name: 'Refresh workers' });
+  const review = tasks.getByRole('button', { name: 'Review task' });
+  const confirm = drawer.getByRole('button', { name: 'Confirm task' });
+  const release = async route => {
+    const reply = await route.fetch();
+    const data = await reply.json();
+    const item = data.workers.find(entry => entry.id === worker.id);
+    item.management.checked_at = new Date(Date.now() - 120000).toISOString();
+    item.required_version = '1.9.0';
+    item.worker_update = { state: 'confirmed', version: '1.7.0', target: { version: '1.7.0' } };
+    item.management.pair.version = '1.7.0';
+    item.worker_ops_ready = false;
+    item.retry_ready = true;
+    return route.fulfill({ response: reply, json: data });
+  };
+  await tasks.getByLabel('Task prompt').fill('Check the selected release');
+  await review.click();
+  await expect(confirm).toBeEnabled();
+  await page.route(workersURL, release);
+  await refresh.evaluate(button => button.click());
+  await expect(confirm).toBeDisabled({ timeout: 12000 });
+  await page.keyboard.press('Escape');
+  await expect(drawer.getByText('Previously confirmed 1.7.0')).toBeVisible();
+  await expect(drawer.getByText(/Management check overdue.*owning Muse chat/)).toBeVisible();
+  await expect(drawer.getByRole('button', { name: 'Retry update' })).toBeEnabled();
+  const history = async route => {
+    const response = await route.fetch();
+    const expired = { ...accepted, state: 'interrupted', reason: 'deadline_exceeded' };
+    const items = [{ ...expired, remote_outcome: 'not_started' },
+      { ...expired, id: 'b'.repeat(32), remote_outcome: 'unknown' },
+      { ...accepted, id: 'c'.repeat(32), state: 'running', kind: 'retry_update' },
+      { ...accepted, id: 'd'.repeat(32), state: 'queued', seen_at: accepted.created_at }];
+    return route.fulfill({ response, json: { items } });
+  };
+  await page.route(opsURL, history);
+  const remote = drawer.getByRole('button', { name: 'Refresh remote activity' });
+  await remote.click();
+  for (const label of ['Expired before pickup', 'Expired · outcome unknown', 'Seen by worker · waiting', 'Update offered · waiting for confirmation']) {
+    await expect(drawer.getByText(label, { exact: true })).toBeVisible();
+  }
+  await page.unroute(opsURL, history);
+  await page.unroute(workersURL, release);
+  await refresh.click();
+  await expect(drawer.getByText('Management reachable at the last check.')).toBeVisible();
+  await remote.click();
+  await expect(drawer.getByText('Expired before pickup')).not.toBeVisible();
 }
 
 async function action(page, path, invoke, status = 200) {

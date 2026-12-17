@@ -131,3 +131,20 @@ test('failed checksum keeps the previous launcher and records evidence for the w
 
   assert.equal(JSON.parse(await f.state.read('hook-update-health.json')).cause, 'archive_digest_mismatch');
 });
+
+test('a recovery pickup blocks both begin and activation without switching the launcher', async t => {
+  const f = await setup(t, { stage: async () => {
+    await f.state.write('management-pickup.json', '{}');
+    return { entry: f.after, observed_digest: nextSHA, http_status: '200' };
+  } });
+  const prior = f.updater(from, f.before);
+  const transport = await prior.worker.load();
+  const offer = () => prior.offer({ id: 'pending', target }, transport, 'req');
+  await f.state.write('management-pickup.json', '{}');
+  await assert.rejects(offer, /update_worker_has_pending_work/);
+  assert.deepEqual(f.actions, []);
+  await f.state.remove('management-pickup.json');
+  await assert.rejects(offer, /update_worker_has_pending_work/);
+  assert.deepEqual(f.actions, ['begin']);
+  assert.equal(await f.bin.read('aaa-muse-worker', 0o700), f.original);
+});

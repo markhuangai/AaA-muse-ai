@@ -105,9 +105,9 @@ func grantControl(ctx context.Context, tx *sql.Tx, lane, workerID string, input 
 	if err != nil {
 		return nil, err
 	}
-	filter := ""
+	filter := " AND COALESCE(json_extract(CAST(data AS TEXT),'$.management'),0)=0"
 	if lane == worker.WorkerOp {
-		filter = " AND kind<>'retry_update'"
+		filter += " AND kind<>'retry_update'"
 	}
 	var id string
 	err = tx.QueryRowContext(ctx, "SELECT id FROM "+table+" WHERE worker_id=?1 AND state='queued' AND deadline_at>?2"+filter+" ORDER BY created_at,id LIMIT 1",
@@ -143,6 +143,11 @@ func (r *Repository) RecordAgentTaskPresence(ctx context.Context, credential [32
 		if err != nil {
 			return err
 		}
+		if m, ok := worker.ManagementFrom(ctx); ok {
+			if _, err = verifyManagement(ctx, tx, workerID, m); err != nil {
+				return err
+			}
+		}
 		if err = checkControlPair(ctx, record); err != nil {
 			return err
 		}
@@ -156,6 +161,9 @@ func (r *Repository) RecordAgentTaskPresence(ctx context.Context, credential [32
 		now := r.databaseTime()
 		record.PresenceRun, record.PresenceSchedule, record.PresenceAt = input.Occurrence, input.ScheduledAt, now
 		receipt = inference.PresenceReceipt{Recorded: true, ReceivedAt: now}
+		if record.Management {
+			return saveControl(ctx, tx, worker.AgentTask, record)
+		}
 		receipt.UsageResult, err = recordWeeklyUsage(ctx, tx, workerID, input.WeeklyUsage, input.ScheduledAt, now)
 		if err != nil {
 			return err

@@ -42,6 +42,16 @@ export interface Worker {
   claim_started_at?: string;
   model_report?: ModelReport;
   worker_update?: WorkerUpdate;
+  management?: {
+    pair: { version: string; sha256: string; contract: string };
+    hook_id: string;
+    checked_at: string;
+    agent_tasks: boolean;
+    blocker?: string;
+  };
+  required_version?: string;
+  retry_ready?: boolean;
+  retry_reason?: string;
   worker_ops_ready?: boolean;
   agent_tasks_ready?: boolean;
   prompt_contract?: string;
@@ -102,7 +112,14 @@ export function isWorker(value: unknown): value is Worker {
     (value.model_report === undefined || modelReport(value.model_report)) &&
     (value.worker_update === undefined || isWorkerUpdate(value.worker_update)) &&
     (value.weekly_usage === undefined || isWeeklyUsage(value.weekly_usage)) &&
-    [value.worker_ops_ready, value.agent_tasks_ready].every(field => field === undefined || typeof field === 'boolean') &&
+    (value.management === undefined || (object(value.management) && object(value.management.pair) &&
+      value.management.hook_id === 'aaa-muse-worker-' + value.id && date(value.management.checked_at) &&
+      typeof value.management.agent_tasks === 'boolean' && typeof value.management.pair.version === 'string' &&
+      typeof value.management.pair.sha256 === 'string' && /^[a-f0-9]{64}$/.test(value.management.pair.sha256) &&
+      value.management.pair.contract === 'managed-hook-v1' &&
+      (value.management.blocker === undefined || typeof value.management.blocker === 'string'))) &&
+    [value.required_version, value.retry_reason].every(field => field === undefined || typeof field === 'string') &&
+    [value.worker_ops_ready, value.agent_tasks_ready, value.retry_ready].every(field => field === undefined || typeof field === 'boolean') &&
     (value.prompt_contract === undefined || typeof value.prompt_contract === 'string') &&
     (value.capabilities_observed_at === undefined || date(value.capabilities_observed_at)) &&
     (value.active_slot_lane === undefined || ['inference', 'worker_op', 'agent_task'].includes(String(value.active_slot_lane))) &&

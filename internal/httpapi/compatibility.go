@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/markhuangai/AaA-muse-ai/internal/inference"
+	"github.com/markhuangai/AaA-muse-ai/internal/service"
 	"github.com/markhuangai/AaA-muse-ai/internal/worker"
 )
 
@@ -33,6 +34,15 @@ func (h *Handler) workerCompatibility(w *response, r *http.Request, logger *slog
 		return r, true
 	}
 	if hookRequest(r) {
+		if strings.HasPrefix(r.URL.Path, hookWorkerPrefix+"management/v1/") && (route == managementCheck || route == managementPickup || route == workerOpResult || strings.HasPrefix(route, taskWorkerBase)) {
+			hook := r.Header.Get("X-Muse-Management-Hook")
+			if len(r.Header.Values("X-Muse-Management-Hook")) != 1 || !inference.Identifier.MatchString(hook) || contact.Contract != worker.UpdateContract || !strings.HasPrefix(contact.Version, "1.") || !strings.HasPrefix(build.Version, "1.") || !service.ValidWorkerDigest(contact.Digest) {
+				inferenceError(w, inference.Reject("unsupported_management_contract", 409))
+				return r, false
+			}
+			w.Header().Set("X-Muse-Management-Protocol", "1")
+			return r.WithContext(worker.WithManagement(r.Context(), worker.ManagementIdentity{Contact: contact, Hook: hook, Exact: build.Paired(contact)})), true
+		}
 		if build.Paired(contact) {
 			logger.Debug("worker.compatibility_accepted", "service_version", build.Version, "worker_version", contact.Version,
 				"worker_contract", contact.Contract, "worker_digest", contact.Digest)

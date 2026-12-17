@@ -558,7 +558,13 @@ func TestDatabaseOpenHonorsDirectoryOwnershipHandoff(t *testing.T) {
 	}
 }
 
-func TestMigrationSevenPreservesHeldJobAndReceiptAcrossRestart(t *testing.T) {
+func TestMigrationPreservesHeldJobAndReceiptAcrossRestart(t *testing.T) {
+	for _, version := range []int{6, 7} {
+		t.Run(strconv.Itoa(version), func(t *testing.T) { checkWorkerMigration(t, version) })
+	}
+}
+
+func checkWorkerMigration(t *testing.T, from int) {
 	path, ctx := privatePath(t), t.Context()
 	var ref inference.Ref
 	const result = `{"id":"reqsix"}`
@@ -568,12 +574,21 @@ func TestMigrationSevenPreservesHeldJobAndReceiptAcrossRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer repo.Close()
-		for i := range 6 {
+		for i := range from {
 			execute(t, repo, migrations[i])
 			execute(t, repo, "INSERT INTO aaa_schema_migrations(version,checksum) VALUES(?1,?2)", i+1, migrationChecksums[i])
 		}
 		enroll(t, repo, "worker")
 		ref = seedRequest(t, repo, "six", "worker", true)
+		if err = repo.write(ctx, func(tx *sql.Tx) error {
+			item := worker.ControlItem{ID: "legacy-task", WorkerID: "worker", State: "queued", Prompt: "controlled", CreatedAt: time.Now(), DeadlineAt: time.Now().Add(time.Hour)}
+			if err := saveControl(ctx, tx, worker.AgentTask, worker.ControlRecord{ControlItem: item}); err != nil {
+				return err
+			}
+			return saveWorkerUpdate(ctx, tx, "worker", worker.UpdateStatus{State: "failed", Reason: "archive_unavailable", ID: "legacy-update"})
+		}); err != nil {
+			t.Fatal(err)
+		}
 		ref.Principal, ref.SubmissionID = "client:alice", "pre-upgrade"
 		if err = repo.WithinInference(ctx, ref, func(s *inference.State) error {
 			job := s.Jobs[ref.JobID]
@@ -595,10 +610,27 @@ func TestMigrationSevenPreservesHeldJobAndReceiptAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	var slot string
+	if err := repo.write(ctx, func(tx *sql.Tx) error {
+		record, err := readControl(ctx, tx, worker.AgentTask, "legacy-task", true)
+		if err != nil {
+			return err
+		}
+		update, err := readWorkerUpdate(ctx, tx, "worker")
+		if err != nil {
+			return err
+		}
+		management, err := readManagement(ctx, tx, "worker")
+		if record.Management || record.State != "queued" || record.Prompt != "controlled" || update.ID != "legacy-update" || management != nil {
+			t.Error("migration changed legacy task, update or management authority")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var version, grants int
 	err := repo.db.QueryRowContext(ctx, `SELECT item_id,(SELECT max(version) FROM aaa_schema_migrations),
 		(SELECT count(*) FROM aaa_oauth_grants) FROM aaa_worker_slots WHERE worker_id='worker' AND lane='inference'`).Scan(&slot, &version, &grants)
-	if err != nil || slot != ref.JobID || version != 7 || grants != 0 {
+	if err != nil || slot != ref.JobID || version != SchemaVersion || grants != 0 {
 		t.Fatal(slot, version, grants, err)
 	}
 	if err := repo.WithinInference(ctx, ref, func(s *inference.State) error {

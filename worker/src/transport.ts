@@ -13,7 +13,7 @@ export interface Network {
 }
 export const network: Network = { fetch, setTimer: setTimeout, clearTimer: clearTimeout };
 export const presenceTimeoutMs = 2500;
-export interface Reply { data: ObjectValue; requestId: string; status: number }
+export interface Reply { paired?: boolean; requiredVersion?: string; data: ObjectValue; requestId: string; status: number }
 export interface Event { id: string; type: string; data: ObjectValue }
 function decoded(decoder: TextDecoder, bytes?: Uint8Array, streaming = false): string {
   try { return decoder.decode(bytes, { stream: streaming }); }
@@ -53,6 +53,11 @@ export class Transport {
     const declared = response.headers.get('x-muse-service-version');
     const pin = response.headers.get('x-muse-paired-worker-sha256');
     if (declared === null && pin === null && (response.status === 429 || response.status >= 500)) return;
+    if (route.startsWith('/api/v1/worker/management/v1/')) {
+      requireValue(response.headers.get('x-muse-management-protocol') === '1' && declared?.startsWith('1.') &&
+        pin && archiveDigest.test(pin), 'unsupported_management_contract', { http_status: response.status });
+      return;
+    }
     const updateOnly = pin !== null && archiveDigest.test(pin) && declared?.startsWith('1.') &&
       (route === '/api/v1/worker/update' || (response.ok && route === '/api/v1/worker/pull' && data.job === null && data.worker_op === undefined && data.agent_task === undefined));
     if (response.ok && route === '/api/v1/worker/pull' && data.update !== undefined) {
@@ -119,7 +124,8 @@ export class Transport {
       const timer = this.net.setTimer(() => controller.abort(), timeoutMs);
       let requestId = this.sys.uuid();
       try {
-        const response = await this.net.fetch(this.endpoint + this.path(route), { method, body: input, redirect: 'manual', signal: controller.signal, headers: { ...(this.credential ? { Authorization: 'Bearer ' + this.credential } : {}), Accept: 'application/json', ...(input === undefined ? {} : { 'Content-Type': 'application/json' }), 'X-Request-Id': requestId, ...this.workerHeaders(), ...metadata, ...(metadata['X-Muse-Enrollment-Operation'] ? { 'X-Muse-Enrollment-Attempt': String(attempt) } : {}) } });
+        const response = await this.net.fetch(this.endpoint + this.path(route), { method, body: input, redirect: 'manual', signal: controller.signal, headers: { ...(this.credential ? { Authorization: 'Bearer ' + this.credential } : {}), Accept: 'application/json', ...(input === undefined ? {} : { 'Content-Type': 'application/json' }), 'X-Request-Id': requestId, ...this.workerHeaders(),
+          ...(route.startsWith('/api/v1/worker/management/v1/') && { 'X-Muse-Management-Hook': text(correlation.checker_job_id) }), ...metadata, ...(metadata['X-Muse-Enrollment-Operation'] ? { 'X-Muse-Enrollment-Attempt': String(attempt) } : {}) } });
         requestId = response.headers.get('x-request-id') || requestId;
         requireValue(response.status < 300 || response.status >= 400, 'redirect_forbidden');
         const raw = await this.body(response);
@@ -137,7 +143,9 @@ export class Transport {
           output: responseValidation ? raw : data });
         this.compatibility(response, route, data, !!metadata['X-Muse-Worker-Updater'], this.hookDigest === undefined ? undefined : metadata['X-Muse-Worker-SHA256'] ?? this.hookDigest);
         if (!response.ok) throw new Failure(response.status === 401 ? 'worker_unauthorized' : 'broker_rejected', { ...correlation, ...validation, request_id: requestId, route, method, attempt, http_status: response.status, reason: typeof data.error === 'string' ? data.error : 'invalid_error_response' }, response.status === 429 || response.status >= 500 || controlRouteUnavailable(response.status, route, data, this.credential));
-        return { data, requestId, status: response.status };
+        const requiredVersion = response.headers.get('x-muse-service-version');
+        return { data, requestId, status: response.status, ...(this.hookDigest && requiredVersion && {
+          requiredVersion, paired: requiredVersion === this.productVersion && response.headers.get('x-muse-paired-worker-sha256') === this.hookDigest }) };
       } catch (error) {
         const failure = error instanceof Failure ? error : new Failure('broker_unreachable', { ...correlation, cause: cause(error), request_id: requestId, route, method, attempt, duration_ms: this.sys.now() - started }, !/CERT|TLS|SSL/.test(cause(error)));
         failure.fields = { ...correlation, request_id: requestId, attempt, ...failure.fields };
