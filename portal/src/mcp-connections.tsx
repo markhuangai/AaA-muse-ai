@@ -14,12 +14,13 @@ function Notice({ notice }: { notice: { message: string; operationID: string; re
 }
 
 export function MCPConnections({ controller, view }: { controller: PortalController; view: View }) {
-  const { mcp, revoke } = view;
+  const { mcp, revoke, enable } = view;
+  const origin = controller.browserOrigin;
   const [selected, select] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const rows = mcp.data?.connections ?? [];
-  const blocked = !view.settings || view.stale || mcp.stale || !!revoke?.pending;
+  const blocked = !view.settings || view.stale || mcp.stale || !!revoke?.pending || !!enable?.pending;
   const target = blocked ? undefined : rows.find(row => row.id === selected && row.status === 'active');
   useLayoutEffect(() => {
     if (target && !dialog.current?.open) dialog.current?.showModal();
@@ -42,14 +43,26 @@ export function MCPConnections({ controller, view }: { controller: PortalControl
       <div className="mcp-actions">
         <span className="muted" role="status">{mcp.loading ? mcp.data ? 'Refreshing connections…' : 'Loading connections…' :
           mcp.stale && mcp.data ? 'Outdated connection list' : mcp.lastGood !== null ? 'Updated ' + timestamp(new Date(mcp.lastGood).toISOString()) : ''}</span>
-        <button onClick={() => void controller.refreshConnections()} disabled={mcp.loading || revoke?.pending}>Refresh connections</button>
+        <button onClick={() => void controller.refreshConnections()} disabled={mcp.loading || revoke?.pending || enable?.pending}>Refresh connections</button>
       </div>
       {mcp.message && <Notice notice={mcp} />}
+      {enable && <Notice notice={enable} />}
       {revoke && <Notice notice={revoke} />}
       {mcp.data && (!mcp.data.endpoint ?
-        <p className="field-note">OAuth linking is off. Set <code>mcp-oauth.origin</code> in config.yaml to enable it.</p> :
+        <div className="oauth-setup">
+          <p>OAuth linking is off.</p>
+          {origin.startsWith('https://') ? <>
+            <dl className="identity-list"><div><dt>Detected address</dt><dd><code>{origin}</code></dd></div></dl>
+            <p id="oauth-warning" className="field-note">Confirm this is the public address for your connector. Otherwise, reopen Settings at the correct address. Previously linked clients with valid grants may regain access.</p>
+            <button type="button" className="primary" aria-describedby="oauth-warning"
+              disabled={blocked || !view.settings?.ready || view.keySave?.pending}
+              onClick={() => void controller.enableOAuth(origin)}>Enable OAuth</button>
+          </> : <p className="field-note">Open Settings at your public HTTPS address to enable OAuth.</p>}
+          <p className="field-note">For read-only mounts, set <code>mcp-oauth.origin</code> in config.yaml to the public HTTPS address without a path.</p>
+        </div> :
         <>
           <dl className="identity-list"><div><dt>Endpoint</dt><dd><code>{mcp.data.endpoint}</code></dd></div></dl>
+          {mcp.data.endpoint !== origin + '/mcp' && <p className="field-note">This portal address differs from the configured address. Use the endpoint above for your connector.</p>}
           {!rows.length && <p className="field-note">No connections yet.</p>}
           {rows.length > 0 && <ul className="mcp-list" aria-label="Linked connectors">{rows.map(row =>
             <li key={row.id}>

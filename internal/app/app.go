@@ -262,9 +262,8 @@ func Run(ctx context.Context, args []string, build service.Build, d Dependencies
 			startup.Error("oauth.failed", "phase", "startup", "cause", "key_reconciliation_failed")
 			return 1
 		}
-		handler.ObserveOAuthKeys = oauth.Observe
+		handler.ConfigureOAuth(origin, oauth)
 		if origin != "" {
-			handler.EnableOAuth(origin, oauth)
 			startup.Info("oauth.configured", "issuer", origin, "audience", origin+"/mcp", "idle_hours", 720)
 		}
 	} else if origin != "" {

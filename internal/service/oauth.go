@@ -23,7 +23,11 @@ type OAuthKeys interface {
 }
 
 type OAuth struct {
-	origin       string
+	origin string
+	*oauthObserver
+}
+
+type oauthObserver struct {
 	repo         *sqlite.Repository
 	keys         OAuthKeys
 	random       io.Reader
@@ -35,7 +39,7 @@ type OAuth struct {
 }
 
 func NewOAuth(origin string, repo *sqlite.Repository, keys OAuthKeys, random io.Reader) *OAuth {
-	return &OAuth{origin: origin, repo: repo, keys: keys, random: random}
+	return &OAuth{origin: origin, oauthObserver: &oauthObserver{repo: repo, keys: keys, random: random}}
 }
 
 type OAuthError struct {

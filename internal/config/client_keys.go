@@ -39,12 +39,16 @@ type ClientKeyFile struct {
 }
 
 func NewClientKeyFile(path string, lookup func(string) (string, bool), initial Config) *ClientKeyFile {
-	file := &ClientKeyFile{path: path, lookup: lookup, rename: os.Rename, sync: (*os.File).Sync}
+	return NewClientKeyFileWithPersistence(path, lookup, initial, os.Rename, (*os.File).Sync)
+}
+
+func NewClientKeyFileWithPersistence(path string, lookup func(string) (string, bool), initial Config, rename func(string, string) error, syncDir func(*os.File) error) *ClientKeyFile {
+	file := &ClientKeyFile{path: path, lookup: lookup, rename: rename, sync: syncDir}
 	file.active.Store(&clientKeySnapshot{config: initial})
 	return file
 }
 
-// Current returns an immutable snapshot of startup settings and active client keys.
+// Current returns an immutable snapshot of startup settings, live client keys and the first configured OAuth origin.
 func (f *ClientKeyFile) Current() *Config { return &f.active.Load().config }
 
 func sameSource(a, b fs.FileInfo) bool {
@@ -75,7 +79,7 @@ func (f *ClientKeyFile) Refresh() error {
 	if err != nil {
 		return keyFileFailure("validate", err)
 	}
-	next, err := f.withKeys(disk.ClientKeys)
+	next, err := f.withLiveSettings(disk)
 	if err != nil {
 		return keyFileFailure("validate_active_roles", err)
 	}
@@ -83,7 +87,8 @@ func (f *ClientKeyFile) Refresh() error {
 	return nil
 }
 
-func (f *ClientKeyFile) withKeys(keys map[string]Secret) (Config, error) {
+func (f *ClientKeyFile) withLiveSettings(disk Config) (Config, error) {
+	keys := disk.ClientKeys
 	next := *f.Current()
 	for name, key := range keys {
 		if key != next.ClientKeys[name] && ReservedOAuthCredential(string(key)) {
@@ -91,6 +96,9 @@ func (f *ClientKeyFile) withKeys(keys map[string]Secret) (Config, error) {
 		}
 	}
 	next.ClientKeys = keys
+	if next.MCPOAuth.Origin == "" {
+		next.MCPOAuth = disk.MCPOAuth
+	}
 	return next, next.Validate()
 }
 
@@ -108,6 +116,26 @@ func (f *ClientKeyFile) Create(ctx context.Context, name string, key Secret) err
 		!usableBearerKey(key) || strings.Contains(name, "${") || strings.Contains(string(key), "${") || strings.Contains(name, string(key)) {
 		return &ClientKeyError{"invalid_client_key", "validate_input", "invalid_name_or_bearer_key"}
 	}
+	return f.edit(ctx, func(raw []byte, disk Config) ([]byte, error) {
+		if _, exists := disk.ClientKeys[name]; exists {
+			return nil, &ClientKeyError{"client_key_conflict", "validate_input", "name_in_use"}
+		}
+		for _, credential := range append(disk.Secrets(), f.Current().Secrets()...) {
+			if credential != "" && string(key) == credential {
+				return nil, &ClientKeyError{"client_key_conflict", "validate_input", "credential_in_use"}
+			}
+		}
+		updated, err := appendClientKey(raw, name, key)
+		if err != nil {
+			return nil, keyFileFailure("edit", err)
+		}
+		return updated, nil
+	})
+}
+
+// A nil edit confirms an identical setting. Re-sync the directory because a
+// previous rename may have been visible before its durability was confirmed.
+func (f *ClientKeyFile) edit(ctx context.Context, change func([]byte, Config) ([]byte, error)) error {
 	dir, err := os.Open(filepath.Dir(f.path))
 	if err != nil {
 		return keyFileFailure("open_directory", err)
@@ -139,23 +167,31 @@ func (f *ClientKeyFile) Create(ctx context.Context, name string, key Secret) err
 	if err != nil {
 		return keyFileFailure("validate", err)
 	}
-	if _, exists := disk.ClientKeys[name]; exists {
-		return &ClientKeyError{"client_key_conflict", "validate_input", "name_in_use"}
-	}
-	for _, credential := range append(disk.Secrets(), f.Current().Secrets()...) {
-		if credential != "" && string(key) == credential {
-			return &ClientKeyError{"client_key_conflict", "validate_input", "credential_in_use"}
-		}
-	}
-	updated, err := appendClientKey(raw, name, key)
+	updated, err := change(raw, disk)
 	if err != nil {
-		return keyFileFailure("edit", err)
+		return err
+	}
+	if updated == nil {
+		if err := ctx.Err(); err != nil {
+			return keyFileFailure("check_request", err)
+		}
+		if err := f.sync(dir); err != nil {
+			return uncertainSync(err)
+		}
+		current, err := os.Lstat(f.path)
+		if err != nil {
+			return keyFileFailure("check_source", err)
+		}
+		if !sameSource(source, current) {
+			return changedKeyFile()
+		}
+		return nil
 	}
 	disk, err = Parse(updated, f.lookup)
 	if err != nil {
 		return keyFileFailure("validate_update", err)
 	}
-	next, err := f.withKeys(disk.ClientKeys)
+	next, err := f.withLiveSettings(disk)
 	if err != nil {
 		return keyFileFailure("validate_active_roles", err)
 	}
@@ -189,11 +225,15 @@ func (f *ClientKeyFile) replace(ctx context.Context, dir *os.File, source fs.Fil
 	// A failed directory sync leaves durability uncertain, but the new file is already visible.
 	f.active.Store(&clientKeySnapshot{source: info, config: next})
 	if err != nil {
-		failure := keyFileFailure("sync_directory", err)
-		failure.Code = "client_key_save_uncertain"
-		return failure
+		return uncertainSync(err)
 	}
 	return nil
+}
+
+func uncertainSync(err error) *ClientKeyError {
+	failure := keyFileFailure("sync_directory", err)
+	failure.Code = "client_key_save_uncertain"
+	return failure
 }
 
 func writeKeyFile(f *os.File, raw []byte) (fs.FileInfo, error) {
@@ -272,6 +312,10 @@ func appendClientKey(raw []byte, name string, key Secret) ([]byte, error) {
 	keys.Content = append(keys.Content,
 		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name, Style: yaml.DoubleQuotedStyle},
 		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: string(key), Style: yaml.DoubleQuotedStyle})
+	return encodeDocument(doc)
+}
+
+func encodeDocument(doc *yaml.Node) ([]byte, error) {
 	var encoded strings.Builder
 	encoder := yaml.NewEncoder(&encoded)
 	encoder.SetIndent(2)

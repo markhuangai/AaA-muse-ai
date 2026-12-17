@@ -1,4 +1,4 @@
-import { checkConnections } from './mcp-connections.mjs';
+import { checkConnections, enableFromSettings } from './mcp-connections.mjs';
 import { browserTransport } from './browser-transport.mjs';
 import { chromium, expect } from '@playwright/test';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -318,6 +318,7 @@ async function clientKeyAndOriginFlows() {
   try {
     for (const width of [1440, 768, 390]) {
       const { page, context } = await open(width, first);
+      if (width === 1440) await enableFromSettings(page, first, second, passed);
       const input = page.getByLabel('Key', { exact: true });
       const nameInput = page.getByLabel('Name', { exact: true });
       await page.getByRole('button', { name: 'Generate', exact: true }).click();
@@ -370,6 +371,8 @@ async function clientKeyAndOriginFlows() {
       await context.close();
     }
     const sibling = await open(390, second);
+    await expect(sibling.page.getByText(/This portal address differs/)).toBeVisible();
+    await expect(sibling.page.getByRole('button', { name: 'Enable OAuth' })).toHaveCount(0);
     await prompt(sibling.page, second);
     await sibling.context.close();
     passed('portal.browser_client_keys_and_origins', { widths: [1440, 768, 390], first_request_authentication: true, https_origins: 2 });

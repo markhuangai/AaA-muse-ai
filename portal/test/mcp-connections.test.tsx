@@ -181,3 +181,121 @@ test('session loss clears connection data, and late writes cannot leak into a ne
     expect(controller.snapshot().requestID).toBe('expired-session');
   }
 });
+
+const address = new URL(endpoint).origin;
+const disabled = () => ({ value: { endpoint: '', connections: [] }, requestID: 'off' });
+
+test('the browser sends its own HTTPS origin once and requires a 204 acknowledgement', async () => {
+  const calls: RequestInit[] = [];
+  let reply = new Response(null, { status: 204, headers: { 'X-Request-Id': 'accepted' } });
+  const api = new BrowserAPI(async (path, init) => {
+    expect(path).toEqual('/api/v1/portal/mcp-connections/enable');
+    calls.push(init!);
+    return reply;
+  }, undefined, () => address);
+  const signal = new AbortController().signal;
+  await expect(api.enableOAuth('https://other.test', 'attempt', signal)).rejects.toMatchObject({ causeCode: 'https_origin_required' });
+  expect(await api.enableOAuth(address, 'enable-id', signal)).toEqual({ requestID: 'accepted' });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ method: 'POST', mode: 'same-origin', credentials: 'same-origin', redirect: 'error',
+    referrerPolicy: 'strict-origin', headers: { 'Content-Type': 'application/json', 'X-Portal-Operation-Id': 'enable-id' },
+    body: JSON.stringify({ origin: address }) });
+  reply = Response.json({});
+  await expect(api.enableOAuth(address, 'attempt', signal)).rejects.toMatchObject({ causeCode: 'invalid_response' });
+});
+
+test('OAuth confirmation fences old reads, repeated clicks and competing saves', async () => {
+  const { controller, api } = fixture();
+  api.mcpConnections = async () => disabled();
+  const old = deferred<ReturnType<typeof list>>(), pending = deferred<{ requestID: string }>();
+  const writes: string[] = [];
+  api.enableOAuth = async origin => { writes.push(origin); return pending.promise; };
+  await controller.login('password'); render(<App controller={controller} />);
+  const button = screen.getByRole('button', { name: 'Enable OAuth' }) as HTMLButtonElement;
+  expect(screen.getByText(address)).toBeTruthy();
+  expect(screen.queryByText(endpoint)).toBeNull();
+  expect(writes).toEqual([]);
+  api.mcpConnections = () => old.promise;
+  act(() => { void controller.refreshConnections(); });
+  fireEvent.click(button);
+  expect(button.disabled).toBe(true);
+  await controller.enableOAuth(address);
+  await controller.createClientKey('blocked', 'other');
+  expect(writes).toEqual([address]);
+  expect(controller.snapshot().keySave).toBeNull();
+  api.mcpConnections = async () => list();
+  await act(async () => { pending.resolve({ requestID: 'saved' }); await settle(); old.resolve(disabled()); await settle(); });
+  expect(screen.getByText(endpoint)).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Enable OAuth' })).toBeNull();
+  expect(api.settingsCalls).toBeGreaterThan(1);
+});
+
+test('HTTP, stale settings and login changes prevent activation or late success', async () => {
+  const { controller, api, system } = fixture();
+  api.browserOrigin = () => 'http://localhost';
+  api.mcpConnections = async () => disabled();
+  await controller.login('password'); render(<App controller={controller} />);
+  expect(screen.getByText(/Open Settings at your public HTTPS/)).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Enable OAuth' })).toBeNull();
+  api.browserOrigin = () => address;
+  system.time += 61_000;
+  await act(async () => { await controller.enableOAuth(address); });
+  expect(controller.snapshot().enable).toBeNull();
+  await act(async () => { await controller.refresh(); await settle(); });
+  const pending = deferred<{ requestID: string }>();
+  api.enableOAuth = () => pending.promise;
+  await act(async () => {
+    const write = controller.enableOAuth(address);
+    await controller.logout();
+    pending.resolve({ requestID: 'late' }); await write;
+  });
+  expect(controller.snapshot().enable).toBeNull();
+  expect(controller.snapshot().phase).toBe('login');
+});
+
+test.each([
+  [409, 'oauth_origin_conflict', 'configuration changed'],
+  [403, 'origin_mismatch', 'rejected the address'],
+  [503, 'oauth_origin_save_failed', 'directory permissions'],
+  [503, 'oauth_origin_save_uncertain', 'Verify config.yaml'],
+  [503, 'oauth_origin_unavailable', 'unavailable'],
+  [0, 'request_timeout', 'response was lost'],
+])('OAuth %s %s reconciles against the latest endpoint', async (status, cause, message) => {
+  const { controller, api } = fixture();
+  api.mcpConnections = async () => disabled();
+  await controller.login('password');
+  api.enableOAuth = async () => { throw new APIError(cause, status, 'failure'); };
+  api.mcpConnections = async () => list();
+  await controller.enableOAuth(address); await settle();
+  expect(controller.snapshot().enable?.message).toContain(message);
+  expect(controller.snapshot().mcp.data?.endpoint).toBe(endpoint);
+});
+
+test('lost activation and failed reconciliation require a fresh read, expired sessions clear the view', async () => {
+  const { controller, api } = fixture();
+  api.mcpConnections = async () => disabled();
+  await controller.login('password');
+  api.enableOAuth = async () => { throw new APIError('request_failed'); };
+  api.mcpConnections = async () => { throw new APIError('service_unavailable', 503); };
+  await controller.enableOAuth(address); await settle();
+  expect(controller.snapshot().enable?.unknown).toBe(true);
+  expect(controller.snapshot().mcp.stale).toBe(true);
+  api.mcpConnections = async () => disabled();
+  await controller.refreshConnections();
+  expect(controller.snapshot().enable?.message).toContain('not confirmed');
+  api.enableOAuth = async () => { throw new APIError('unauthorized', 401); };
+  await controller.enableOAuth(address);
+  expect(controller.snapshot().phase).toBe('login');
+});
+
+test('an alias keeps the configured endpoint and revocation controls without offering activation', async () => {
+  const { controller, api } = fixture();
+  api.browserOrigin = () => 'https://alias.test';
+  api.mcpConnections = async () => list(first);
+  await controller.login('password');
+  render(<App controller={controller} />);
+  expect(screen.getByText(endpoint)).toBeTruthy();
+  expect(screen.getByText(/This portal address differs from the configured address/)).toBeTruthy();
+  expect((screen.getByRole('button', { name: 'Revoke connection ' + first.id }) as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.queryByRole('button', { name: 'Enable OAuth' })).toBeNull();
+});
