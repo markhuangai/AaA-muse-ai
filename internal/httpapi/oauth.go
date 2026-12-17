@@ -28,6 +28,7 @@ const (
 	oauthToken        = "/oauth/token"
 	oauthRevoke       = "/oauth/revoke"
 	oauthConnections  = "/api/v1/portal/mcp-connections"
+	oauthEnable       = oauthConnections + "/enable"
 	oauthDisconnect   = oauthConnections + "/{id}/revoke"
 	oauthBodyLimit    = 16 * 1024
 	// A valid manual Bearer key can occupy the broker's HTTP header limit
@@ -50,7 +51,16 @@ type oauthWindow struct {
 	peers  map[string]int
 }
 
-// EnableOAuth runs during startup, before the MCP tool catalog is built.
+// ConfigureOAuth runs before serving. A disabled broker still tracks key invalidations.
+func (h *Handler) ConfigureOAuth(origin string, svc *service.OAuth) {
+	if origin == "" {
+		h.ObserveOAuthKeys = svc.Observe
+		h.activation = &oauthActivation{observer: svc}
+		return
+	}
+	h.EnableOAuth(origin, svc)
+}
+
 func (h *Handler) EnableOAuth(origin string, svc *service.OAuth) {
 	h.ObserveOAuthKeys = svc.Observe
 	h.oauth = &oauthHTTP{

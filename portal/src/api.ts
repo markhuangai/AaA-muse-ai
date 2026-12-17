@@ -84,6 +84,8 @@ export interface API {
   logout(operation: string, signal: AbortSignal): Promise<void>;
   settings(operation: string, signal: AbortSignal): Promise<{ value: Settings; requestID: string }>;
   createClientKey(name: string, key: string, operation: string, signal: AbortSignal): Promise<{ value: string; requestID: string }>;
+  browserOrigin(): string;
+  enableOAuth(origin: string, operation: string, signal: AbortSignal): Promise<{ requestID: string }>;
   mcpConnections(operation: string, signal: AbortSignal): Promise<{ value: MCPConnections; requestID: string }>;
   revokeConnection(id: string, operation: string, signal: AbortSignal): Promise<{ requestID: string }>;
   workers(operation: string, signal: AbortSignal): Promise<{ value: Worker[]; requestID: string }>;
@@ -96,6 +98,8 @@ export interface API {
   cancelRequest(id: string, submission: string, operation: string, signal: AbortSignal): Promise<{ value: Execution; requestID: string }>;
   report(value: BrowserReport, signal: AbortSignal): Promise<void>;
 }
+
+const enablePath = '/api/v1/portal/mcp-connections/enable';
 
 export class BrowserAPI implements API {
   readonly workerRemote = new WorkerRemoteAPI((...args) => this.request(...args));
@@ -111,13 +115,17 @@ export class BrowserAPI implements API {
     const headers: Record<string, string> = { 'X-Portal-Operation-Id': operation };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     try {
-      const response = await this.fetcher(path, { method, headers, signal: abort.signal, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
+      const response = await this.fetcher(path, { method, headers,
+        // The portal's no-referrer default can suppress the Origin needed for confirmation.
+        ...(path === enablePath ? { referrerPolicy: 'strict-origin' as const, mode: 'same-origin' as const } : {}),
+        signal: abort.signal, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
       const requestID = response.headers.get('X-Request-Id') || '';
       if (!response.ok) {
         let reason = response.status === 401 ? 'unauthorized' : response.status === 429 ? 'throttled' : response.status >= 500 ? 'service_unavailable' : 'request_failed';
         try {
           const data: unknown = await response.json();
           if (object(data) && ['invalid_worker_name', 'worker_not_found', 'worker_package_unconfigured', 'https_origin_required',
+            'oauth_origin_conflict', 'oauth_origin_save_failed', 'oauth_origin_save_uncertain', 'oauth_origin_unavailable',
             'invalid_client_key', 'client_key_conflict', 'client_key_save_failed', 'client_key_save_uncertain',
             'history_not_found', 'invalid_cursor', 'experiment_already_completed', 'inference_not_found', 'submission_conflict',
             'invalid_session', 'portal_session_unavailable', 'session_capacity_exhausted',
@@ -181,6 +189,15 @@ export class BrowserAPI implements API {
       throw new APIError('invalid_response', result.status, result.requestID);
     }
     return { value: result.data.name, requestID: result.requestID };
+  }
+
+  browserOrigin() { return this.origin(); }
+
+  async enableOAuth(origin: string, operation: string, signal: AbortSignal) {
+    if (!origin.startsWith('https://') || origin !== this.origin()) throw new APIError('https_origin_required');
+    const { status, requestID } = await this.request(enablePath, 'POST', operation, signal, { origin });
+    if (status !== 204 || !requestID) throw new APIError('invalid_response', status, requestID);
+    return { requestID };
   }
 
   async mcpConnections(operation: string, signal: AbortSignal) {

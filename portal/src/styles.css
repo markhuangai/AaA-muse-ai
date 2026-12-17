@@ -371,6 +371,8 @@ html:has(.worker-drawer:modal) { overflow: hidden; }
 .worker-remote-list time { color: var(--muted); font-size: 12px; }
 .worker-remote-output pre { white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--rule); border-radius: 6px; }
 
+.oauth-setup { display: grid; gap: 12px; justify-items: start; }
+.oauth-setup .identity-list { width: 100%; }
 .mcp-panel { overflow-wrap: anywhere; }
 .mcp-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
 .mcp-actions .danger-action { margin-top: 0; }

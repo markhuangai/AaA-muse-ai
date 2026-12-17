@@ -257,7 +257,7 @@ func (c Config) Validate() error {
 	if err != nil || portErr != nil || p < 1 || p > 65535 {
 		return bad("server.listen", "invalid_address")
 	}
-	if c.MCPOAuth.Origin != "" && !canonicalHTTPSOrigin(c.MCPOAuth.Origin) {
+	if c.MCPOAuth.Origin != "" && !CanonicalHTTPSOrigin(c.MCPOAuth.Origin) {
 		return bad("mcp-oauth.origin", "canonical_https_origin_required")
 	}
 	if strings.TrimSpace(string(c.Portal.Password)) == "" {
@@ -321,7 +321,7 @@ func (c Config) Secrets() []string {
 // Require the same representation a browser sends in its Origin header.
 var dnsLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
-func canonicalHTTPSOrigin(origin string) bool {
+func CanonicalHTTPSOrigin(origin string) bool {
 	u, err := url.Parse(origin)
 	if err != nil || origin != "https://"+u.Host || u.Hostname() == "" || strings.ContainsAny(u.Host, "%@") {
 		return false

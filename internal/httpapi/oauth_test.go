@@ -65,7 +65,11 @@ func newOAuthFixture(t *testing.T) *oauthFixture {
 	h.ClientKeys = config.NewClientKeyFile(f.path, os.LookupEnv, settings)
 	h.Authority = auth.NewWithConfiguration(h.ClientKeys.Current)
 	h.Portal = service.NewPortal(h.Authority, rand.Reader, h.Now)
-	f.dbPath = filepath.Join(dir, "broker.sqlite3")
+	state := filepath.Join(dir, "state")
+	if err := os.Mkdir(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.dbPath = filepath.Join(state, "broker.sqlite3")
 	repo, err := sqlite.OpenWithClock(t.Context(), f.dbPath, h.Now)
 	if err != nil {
 		t.Fatal(err)

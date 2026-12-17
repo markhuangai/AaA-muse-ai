@@ -8,7 +8,7 @@ export function ClientKeys({ controller, view }: { controller: PortalController;
   const [generated, setGenerated] = useState(false);
   const [copyStatus, setCopyStatus] = useState('');
   const names = view.settings?.client_key_names;
-  const pending = view.keySave?.pending;
+  const pending = view.keySave?.pending || view.enable?.pending;
 
   function generate() {
     setKey('aaa_muse_ai_' + randomHex(32));
@@ -53,7 +53,7 @@ export function ClientKeys({ controller, view }: { controller: PortalController;
         <div className="copy-controls">
           <button type="button" onClick={generate} disabled={pending}>Generate</button>
           {generated && <button type="button" onClick={() => void copy()}>Copy key</button>}
-          <button type="submit" className="primary" disabled={!name.trim() || !key || pending}>{pending ? 'Saving…' : 'Save client key'}</button>
+          <button type="submit" className="primary" disabled={!name.trim() || !key || pending}>{view.keySave?.pending ? 'Saving…' : 'Save client key'}</button>
         </div>
         {copyStatus && <p className="field-note" role="status">{copyStatus}</p>}
       </form>

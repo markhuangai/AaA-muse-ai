@@ -813,3 +813,41 @@ func TestConnectorSuccessfulReadReconfirmsConfigAfterSiblingLinks(t *testing.T) 
 		})
 	}
 }
+
+func TestOAuthOriginRetryInvalidationAfterRestore(t *testing.T) {
+	f := newConnector(t)
+	ctx := t.Context()
+	issued := f.issue(t, f.a, f.code(t))
+	pending := f.code(t)
+	observer := NewOAuth("", f.a.repo, &f.keys, rand.Reader)
+	if err := observer.Observe(ctx, f.log); err != nil {
+		t.Fatal(err)
+	}
+	f.keys.set("replacement")
+	if _, err := f.db.Exec("CREATE TRIGGER block_key_change BEFORE UPDATE OF reason ON aaa_oauth_grants BEGIN SELECT RAISE(ABORT,'test_key_change'); END"); err != nil {
+		t.Fatal(err)
+	}
+	f.keys.current.MCPOAuth.Origin = connectorOrigin
+	_, _, err := observer.ConfiguredIssuer(ctx, f.log)
+	rejectConnector(t, err, "temporarily_unavailable")
+	f.keys.set(connectorKey)
+	f.keys.current.MCPOAuth.Origin = connectorOrigin
+	_, _, err = observer.ConfiguredIssuer(ctx, f.log)
+	rejectConnector(t, err, "temporarily_unavailable")
+	if _, err = f.db.Exec("DROP TRIGGER block_key_change"); err != nil {
+		t.Fatal(err)
+	}
+	origin, active, err := observer.ConfiguredIssuer(ctx, f.log)
+	if err != nil || origin != connectorOrigin || active.oauthObserver != observer.oauthObserver || active.pendingFence.Load() {
+		t.Fatal("activation lost the observer or failed to reconcile", err)
+	}
+	_, err = active.Access(ctx, f.log, issued.AccessToken)
+	rejectConnector(t, err, "invalid_token")
+	_, err = f.b.Access(ctx, f.log, issued.AccessToken)
+	rejectConnector(t, err, "invalid_token")
+	_, err = f.b.Exchange(ctx, f.log, pending)
+	rejectConnector(t, err, "invalid_grant")
+	if !strings.Contains(f.out.String(), "binding_invalidation_pending") || !strings.Contains(f.out.String(), "key_changed") {
+		t.Fatal("missing diagnostic trail")
+	}
+}

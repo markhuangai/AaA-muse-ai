@@ -47,6 +47,7 @@ const emptyConnections = (): ConnectionsView => ({
 });
 export interface View {
   mcp: ConnectionsView;
+  enable: { pending: boolean; message: string; requestID: string; operationID: string; unknown?: boolean } | null;
   revoke: { id: string; pending: boolean; message: string; operationID: string; requestID: string } | null;
   page: 'settings' | 'workers' | 'requests';
   phase: 'login' | 'signing_in' | 'restoring' | 'restore_failed' | 'authenticated' | 'signing_out' | 'logout_unconfirmed';
@@ -59,7 +60,7 @@ export interface View {
   operationID: string;
   keySave: { pending: boolean; message: string; requestID: string; operationID: string } | null;
 }
-const initial = (page: View['page'] = 'settings'): View => ({ page, phase: 'login', settings: null, loading: false, stale: false, lastGood: null, message: '', requestID: '', operationID: '', keySave: null, mcp: emptyConnections(), revoke: null });
+const initial = (page: View['page'] = 'settings'): View => ({ page, phase: 'login', settings: null, loading: false, stale: false, lastGood: null, message: '', requestID: '', operationID: '', keySave: null, enable: null, mcp: emptyConnections(), revoke: null });
 
 export class PortalController {
   #view = initial();
@@ -176,7 +177,10 @@ export class PortalController {
     this.#mcpVersion++;
     this.#mcpTimer();
     this.change({ page, mcp: emptyConnections() });
-    if (page === 'settings') void this.refreshConnections();
+    if (page === 'settings') {
+      if (this.#view.stale) void this.refresh();
+      else void this.refreshConnections();
+    }
     if (page === 'workers' && this.#view.phase === 'authenticated') this.workers.activate();
     if (page === 'requests' && this.#view.phase === 'authenticated') this.history.activate();
   }
@@ -202,7 +206,7 @@ export class PortalController {
   }
 
   async refresh() {
-    if (this.#view.phase !== 'authenticated') return;
+    if (this.#view.phase !== 'authenticated' || this.#view.enable?.pending) return;
     this.freshness();
     void this.refreshConnections();
     if (this.#refreshing) return;
@@ -239,12 +243,12 @@ export class PortalController {
   private connectionFreshness() {
     const { mcp } = this.#view;
     if (mcp.stale || mcp.lastGood === null || this.system.now() - mcp.lastGood < 60_000) return;
-    this.change({ mcp: { ...mcp, stale: true, message: 'Connections are out of date. Refresh before revoking.' } });
+    this.change({ mcp: { ...mcp, stale: true, message: 'Connections are out of date. Refresh before making changes.' } });
     this.report('stale_data', mcp.operationID, mcp.requestID, 0, mcp.lastGood);
   }
 
   async refreshConnections() {
-    if (this.#view.phase !== 'authenticated' || this.#view.page !== 'settings' || this.#view.revoke?.pending) return;
+    if (this.#view.phase !== 'authenticated' || this.#view.page !== 'settings' || this.#view.enable?.pending || this.#view.revoke?.pending) return;
     this.connectionFreshness();
     if (this.#view.mcp.loading) return;
     const version = ++this.#mcpVersion;
@@ -254,6 +258,12 @@ export class PortalController {
       const { value, requestID } = await this.api.mcpConnections(operationID, this.#abort.signal);
       if (version !== this.#mcpVersion) return;
       this.#mcpTimer();
+      const enable = this.#view.enable;
+      if (enable?.unknown) {
+        this.change({ enable: { ...enable, unknown: false, message: value.endpoint
+          ? 'The response was lost. Check the configured endpoint below.'
+          : 'Activation was not confirmed. Check the address before trying again.' } });
+      }
       this.change({ mcp: { data: value, loading: false, stale: false, lastGood: this.system.now(), message: '', operationID, requestID } });
       this.#mcpTimer = this.system.schedule(() => this.connectionFreshness(), 60_000);
     } catch (error) {
@@ -265,6 +275,46 @@ export class PortalController {
       this.report(failure.causeCode === 'request_timeout' ? 'request_timeout' : failure.status >= 500 ? 'service_unavailable' : 'request_failed',
         operationID, failure.requestID, this.system.now() - start, this.#view.mcp.lastGood);
     }
+  }
+
+  get browserOrigin() { return this.api.browserOrigin(); }
+
+  async enableOAuth(origin: string) {
+    this.freshness();
+    this.connectionFreshness();
+    const { phase, page, settings, stale, enable, revoke, keySave, mcp } = this.#view;
+    if (phase !== 'authenticated' || page !== 'settings' || !settings?.ready || stale || mcp.stale ||
+      mcp.data?.endpoint !== '' || enable?.pending || revoke?.pending || keySave?.pending ||
+      !origin.startsWith('https://') || origin !== this.browserOrigin) return;
+
+    const generation = this.#generation;
+    const version = ++this.#mcpVersion;
+    this.#settingsVersion++;
+    this.#mcpTimer();
+    const operationID = this.system.id(), start = this.system.now();
+    this.change({ stale: true, mcp: { ...mcp, stale: true, loading: false },
+      enable: { pending: true, operationID, requestID: '', message: 'Enabling OAuth…' } });
+    let notice: NonNullable<View['enable']>;
+    try {
+      const { requestID } = await this.api.enableOAuth(origin, operationID, this.#abort.signal);
+      notice = { pending: false, operationID, requestID, message: 'The broker confirmed the OAuth configuration.' };
+    } catch (error) {
+      if (generation !== this.#generation) return;
+      const failure = error instanceof APIError ? error : new APIError('request_failed');
+      if (failure.status === 401) { this.endSession('Your session ended. Sign in again.', failure.requestID, operationID); return; }
+      const message = failure.status === 409 ? 'The configuration changed. Check the current endpoint.' :
+        failure.causeCode === 'oauth_origin_save_failed' ? 'Could not save config.yaml. Check the configuration directory permissions and broker logs.' :
+        failure.causeCode === 'oauth_origin_save_uncertain' ? 'The change may be active. Verify config.yaml and its storage before relying on it after a restart.' :
+        failure.causeCode === 'oauth_origin_unavailable' ? 'OAuth configuration is unavailable. Check the broker logs.' :
+        failure.status >= 400 && failure.status < 500 ? 'The broker rejected the address. Check the public HTTPS address and proxy settings.' : '';
+      notice = { pending: false, operationID, requestID: failure.requestID, unknown: !message,
+        message: message || 'Activation outcome unknown. Refresh connections before trying again.' };
+      this.report(failure.causeCode === 'request_timeout' ? 'request_timeout' : failure.status >= 500 ? 'service_unavailable' : 'request_failed',
+        operationID, failure.requestID, this.system.now() - start, mcp.lastGood);
+    }
+    if (generation !== this.#generation) return;
+    this.change({ enable: version === this.#mcpVersion ? notice : null });
+    await this.refresh();
   }
 
   async revokeConnection(id: string) {
@@ -297,7 +347,7 @@ export class PortalController {
   }
 
   async createClientKey(name: string, key: string) {
-    if (this.#view.phase !== 'authenticated' || this.#view.keySave?.pending) return;
+    if (this.#view.phase !== 'authenticated' || this.#view.keySave?.pending || this.#view.enable?.pending) return;
     const generation = this.#generation;
     const operationID = this.system.id();
     this.change({ keySave: { pending: true, message: '', requestID: '', operationID } });

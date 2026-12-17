@@ -86,6 +86,8 @@ export class TestAPI implements API {
   async createClientKey(name: string, key: string) { return this.createKeyWork(name, key); }
   async logout() { this.logoutCalls++; return this.logoutWork(); }
   async report(value: BrowserReport) { this.reports.push(value); return this.reportWork(value); }
+  browserOrigin() { return 'https://broker.test:8443'; }
+  async enableOAuth(_origin: string, _operation: string, _signal: AbortSignal) { return { requestID: 'enable' }; }
   async mcpConnections(_operation: string, _signal: AbortSignal): Promise<{ value: MCPConnections; requestID: string }> {
     return { value: { endpoint: '', connections: [] }, requestID: 'list-connections' };
   }

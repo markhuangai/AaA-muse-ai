@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -245,7 +246,64 @@ class Portal(WorkerAuth):
         require(any(e["msg"] == "request.exchange" and e["response_capture"] == "credentials_omitted" for e in events), "login credential omission not recorded")
         self.receipt("portal.capture_protection", complete=True, info_filter=True, credential_scan=True)
 
+    def origin_diagnostics(self, brokers, pin):
+        proof, = (item for item in self.receipts if item["case"] == "portal.oauth_origin_live")
+        traces = []
+        for index, (container, origin, _) in enumerate(brokers):
+            saving = index == 0
+            request = proof["request_id" if saving else "discovery_request_id"]
+            filters = {"operation_id": proof["operation_id"]} if saving else {"since": proof["since"], "until": proof["until"]}
+            output = self.logs(container)
+            self.assert_private(output)
+            console = list(map(json.loads, output.splitlines()))
+            require(all(e["level"] != "DEBUG" for e in console), "DEBUG leaked to shared broker stdout")
+            path = "/api/v1/admin/diagnostics/export?" + urllib.parse.urlencode(filters)
+            status, _, capture = self.api(path, self.admin, origin=origin)
+            require(status == 200, "filtered OAuth export failed")
+            metadata, events = self.decode_export(capture)
+            require(metadata["complete"] and not metadata["omissions"], "incomplete OAuth activation evidence")
+            expected = ["oauth.configured"] + (["portal.oauth_origin_saved"] if saving else []) + ["oauth.exchange", "request.completed"]
+            trace = [e for e in events if e.get("request_id") == request and e["msg"] in expected]
+            trace.sort(key=lambda e: datetime.fromisoformat(e["time"].replace("Z", "+00:00")))
+            require([e["msg"] for e in trace] == expected, "missing, repeated or unordered OAuth activation events")
+            require(all(e["revision"] == self.args.source_sha and e["instance_id"] == trace[0]["instance_id"] and
+                        e["level"] == ("DEBUG" if e["msg"] == "oauth.exchange" else "INFO") for e in trace),
+                    "inconsistent OAuth activation identity or severity")
+            require([e for e in console if e.get("request_id") == request and e["msg"] in expected] ==
+                    [e for e in trace if e["level"] == "INFO"], "OAuth lifecycle stdout differs from capture")
+            active, exchange, completed = trace[0], trace[-2], trace[-1]
+            require(active["issuer"] == pin and active["audience"] == pin + "/mcp" and active["outcome"] == "active" and
+                    active["source"] == ("portal" if saving else "shared_config"), "incorrect OAuth activation source")
+            require(exchange["status"] == completed["status"] == (204 if saving else 200) and
+                    exchange["response_capture"] == "credentials_omitted", "incorrect OAuth exchange evidence")
+            if saving:
+                require(all(e["operation_id"] == proof["operation_id"] for e in trace) and trace[1]["portal_session_id"] and
+                        trace[1]["status"] == 204 and trace[1]["issuer"] == pin, "unconfirmed origin save")
+            else:
+                require(active["route"] == "/.well-known/oauth-protected-resource/mcp", "sibling needed a warm-up request")
+            traces.append(trace)
+        require(traces[0][0]["instance_id"] != traces[1][0]["instance_id"] and
+                datetime.fromisoformat(traces[0][-1]["time"].replace("Z", "+00:00")) <=
+                datetime.fromisoformat(traces[1][0]["time"].replace("Z", "+00:00")), "invalid sibling adoption sequence")
+
     def client_keys(self):
+        browser = self.browser_login(operation="origin-read-only-login")
+        issuer = "https://" + urllib.parse.urlsplit(self.origin_url).netloc
+        op = "origin-read-only-save"
+        status, headers, body = self.api("/api/v1/portal/mcp-connections/enable", method="POST", data={"origin": issuer},
+                                         headers={**browser, "Origin": issuer, "Sec-Fetch-Site": "same-origin", "X-Portal-Operation-Id": op})
+        require(status == 503 and json.loads(body)["error"] == "oauth_origin_save_failed", "read-only origin was accepted")
+        failure, events = self.diagnose(headers["X-Request-Id"], "portal.oauth_origin_failed")
+        require(failure["operation_id"] == op and failure["level"] == "ERROR" and failure["portal_session_id"] and
+                failure["stage"] == "create_temporary" and failure["cause"] in ("read-only file system", "permission denied") and
+                not failure["visible"] and failure["issuer"] == issuer and failure["outcome"] == "failed" and
+                any(e["msg"] == "request.exchange" and e["response_capture"] == "credentials_omitted" for e in events),
+                "missing protected failure evidence for OAuth origin")
+        console = [e for e in map(json.loads, self.logs(self.main_service).splitlines()) if e.get("operation_id") == op]
+        require(any(e["msg"] == "portal.oauth_origin_failed" for e in console) and all(e["level"] != "DEBUG" for e in console),
+                "wrong origin failure level at INFO")
+        self.receipt("portal.oauth_origin_diagnosis", request_id=headers["X-Request-Id"], cause=failure["cause"],
+                     corrective_action="Mount the configuration directory writable or supply the public HTTPS origin in YAML.")
         failure_key = "readonly-save-canary"
         self.secrets.append(failure_key)
         session, _ = self.login()
@@ -274,11 +332,9 @@ class Portal(WorkerAuth):
         proxies = []
         configured = False
         try:
-            # Reserve the public TLS origin before either broker reads its configuration.
             for index in range(2):
                 proxies.append(TLSFixture(self, "http://127.0.0.1:1", "client-keys-tls-" + str(index)))
             config = super().configuration()
-            config["mcp-oauth"] = {"origin": proxies[0].origin}
             (directory / "config.yaml").write_text("# shared broker configuration\n" + json.dumps(config))
             configured = True
             set_owner("10001:10001")
@@ -290,11 +346,17 @@ class Portal(WorkerAuth):
             keys = json.loads((self.root / "browser-client-key-secrets.json").read_text())
             self.secrets.extend(item["key"] for item in keys)
             require(len(keys) == 4, "browser did not save all named clients")
+            self.origin_diagnostics(brokers, proxies[0].origin)
             first, origin, _ = brokers[0]
             self.docker("restart", first)
             origin = self.origin(first)
             brokers[0] = (first, origin, brokers[0][2])
             self.ready(first, origin)
+            pin = proxies[0].origin
+            status, _, body = self.api("/.well-known/oauth-authorization-server", origin=origin,
+                                       headers={"Host": urllib.parse.urlsplit(pin).netloc})
+            require(status == 200 and json.loads(body)["issuer"] == pin, "restart lost the public issuer")
+            self.receipt("portal.oauth_origin_restart", configured_before_login=True)
             raw = self.run_tools("cat", "/fixture/config.yaml", options=("--mount", mount)).stdout
             require(raw.startswith("# shared broker configuration"), "YAML comment was lost")
             require(self.run_tools("stat", "-c", "%a", "/fixture/config.yaml", options=("--mount", mount)).stdout.strip() == "600", "file mode changed")
@@ -306,6 +368,8 @@ class Portal(WorkerAuth):
                 require(status == 200, "shared broker diagnostic export failed")
                 metadata, events = self.decode_export(capture)
                 require(metadata["complete"] and not metadata["omissions"], "shared broker diagnostic export incomplete")
+                active = [e for e in events if e["msg"] == "oauth.configured" and e.get("issuer") == pin and e.get("outcome") == "active"]
+                require(len(active) == 1 and active[0]["audience"] == pin + "/mcp", "missing or repeated live activation")
                 self.assert_private(self.logs(container))
                 self.assert_private(json.dumps(events))
             self.receipt("portal.shared_client_keys", broker_count=2, restart_persisted=True, key_values_private=True)

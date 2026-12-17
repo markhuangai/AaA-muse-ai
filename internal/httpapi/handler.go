@@ -47,6 +47,7 @@ type Handler struct {
 	Failed               <-chan struct{}
 	mcpHandler           http.Handler
 	oauth                *oauthHTTP
+	activation           *oauthActivation
 }
 
 type response struct {
@@ -167,15 +168,33 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		w.capture, w.captureReason = false, "mcp_exchange_omitted"
 	}
 	publicOAuth := publicOAuthRoute(route)
-	if route == "/api/v1/portal/login" || publicOAuth || route == oauthConnections || route == oauthDisconnect {
+	if route == "/api/v1/portal/login" || publicOAuth || route == oauthConnections || route == oauthDisconnect || route == oauthEnable {
 		w.capture, w.captureReason = false, "credentials_omitted"
 	}
-	oauthRequest := h.oauth != nil && (publicOAuth || w.mcp || route == oauthConnections || route == oauthDisconnect)
-	if oauthRequest {
-		logger = logger.With("issuer", h.oauth.origin, "audience", h.oauth.origin+mcpRoute, "attempt", 1)
+	oauthRoute := publicOAuth || w.mcp || route == oauthConnections || route == oauthDisconnect || route == oauthEnable
+	portalRead := route == oauthConnections || route == oauthDisconnect || route == "/api/v1/portal/settings" || route == "/api/v1/admin/status"
+	if oauthRoute || portalRead {
 		if h.Service != nil {
 			logger = logger.With("version", h.Service.Build().Version)
 		}
+		if h.activation != nil {
+			if active := h.activation.active.Load(); active != nil {
+				h = active
+			}
+		}
+	}
+	var activationErr error
+	activateBeforeAuth := h.activation != nil && (publicOAuth || w.mcp)
+	activateAfterAuth := h.activation != nil && portalRead
+	if activateBeforeAuth {
+		h, activationErr = h.activateOAuth(r.Context(), logger, "shared_config")
+	}
+	if route == oauthEnable {
+		logger = logger.With("input_capture", "credentials_omitted", "attempt", 1)
+	}
+	oauthRequest := route == oauthEnable || (h.oauth != nil && oauthRoute)
+	if oauthRequest && route != oauthEnable {
+		logger = logger.With("issuer", h.oauth.origin, "audience", h.oauth.origin+mcpRoute, "attempt", 1)
 	}
 	role := "unauthenticated"
 	portalSessionID := ""
@@ -235,6 +254,10 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	if publicOAuth {
+		if activationErr != nil {
+			writeJSON(w, 503, map[string]string{"error": "temporarily_unavailable"})
+			return
+		}
 		h.serveOAuth(w, r, logger, route)
 		return
 	}
@@ -245,11 +268,13 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		}
 		logger = logger.With("operation_id", operation, "portal_operation_id", operation)
 	}
-	if h.ObserveOAuthKeys != nil {
+	// First activation and the serialized enable operation perform their own observation.
+	observeKeys := !activateBeforeAuth && !activateAfterAuth && route != oauthEnable
+	if observeKeys && h.ObserveOAuthKeys != nil {
 		if err := h.ObserveOAuthKeys(r.Context(), logger); err != nil {
 			logger.Error("oauth.failed", "phase", "key_observation", "cause", "key_reconciliation_failed", "outcome", "direct_roles_retained")
 		}
-	} else if h.ClientKeys != nil {
+	} else if observeKeys && h.ClientKeys != nil {
 		if err := h.ClientKeys.Refresh(); err != nil {
 			failure := err.(*config.ClientKeyError)
 			logger.Error("client_key.reload_failed", "stage", failure.Stage, "cause", failure.Cause, "outcome", "retained_last_valid")
@@ -260,6 +285,10 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if w.mcp && activationErr != nil && role != "client" {
+		writeJSON(w, 503, map[string]string{"error": "temporarily_unavailable"})
+		return
+	}
 	if w.mcp && h.oauth != nil {
 		var ok bool
 		r, role, clientID, ok = h.oauth.mcpIdentity(w, r, logger, role, clientID)
@@ -330,6 +359,11 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	if route == "/api/v1/portal/session" && !hasAuthorization && cookie == "" {
 		portalError(w, &service.PortalError{Reason: "invalid_session", Status: 401})
+		return
+	}
+	if route == oauthEnable && (hasAuthorization || len(r.CookiesNamed(portalCookieName)) != 1) {
+		logger.Warn("portal.oauth_origin_rejected", "cause", "browser_session_required", "outcome", "rejected")
+		writeJSON(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
 	if route == oauthDisconnect && hasAuthorization && !allowPortalWrite(w, r, logger) {
@@ -443,7 +477,20 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		return
 	default:
 	}
+	if activateAfterAuth {
+		h, activationErr = h.activateOAuth(r.Context(), logger, "shared_config")
+		if activationErr != nil && route != "/api/v1/admin/status" {
+			writeJSON(w, 503, map[string]string{"error": "oauth_origin_unavailable"})
+			return
+		}
+		if h.oauth != nil && oauthRoute {
+			oauthRequest = true
+			logger = logger.With("issuer", h.oauth.origin, "audience", h.oauth.origin+mcpRoute, "attempt", 1)
+		}
+	}
 	switch route {
+	case oauthEnable:
+		h.enableOrigin(w, r, logger, body)
 	case "/api/v1/portal/login", "/api/v1/portal/logout", "/api/v1/portal/session", "/api/v1/portal/settings", "/api/v1/portal/events":
 		h.portalRequest(w, r, logger, route, browserSession, body)
 	case oauthConnections, oauthDisconnect:

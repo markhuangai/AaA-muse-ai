@@ -99,7 +99,7 @@ func adminControlLane(route string) string {
 }
 
 func requireControlJSON(route, method string) bool {
-	return method == http.MethodPost && (adminControlLane(route) != "" ||
+	return method == http.MethodPost && (adminControlLane(route) != "" || route == oauthEnable ||
 		route == "/api/v1/portal/login" || route == "/api/v1/portal/events" || route == "/api/v1/portal/client-keys")
 }
 
@@ -114,6 +114,8 @@ func hasJSONContentType(r *http.Request) bool {
 
 func controlBodyLimit(route string) int64 {
 	switch route {
+	case oauthEnable:
+		return 1024
 	case opsRoute, opCancelRoute, taskCancelRoute:
 		return 64 * 1024
 	case tasksRoute:

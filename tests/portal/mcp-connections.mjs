@@ -102,6 +102,12 @@ async function consent({ browser, origin, width, client, remember, privateStorag
     const tokens = await exchange.json();
     expect(!!tokens.access_token && !!tokens.refresh_token).toBe(true);
     remember(tokens.access_token, tokens.refresh_token);
+    const catalog = await context.request.post(origin + '/mcp', { maxRedirects: 0,
+      headers: { Authorization: 'Bearer ' + tokens.access_token, Accept: 'application/json, text/event-stream' },
+      data: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} } });
+    expect(catalog.status()).toBe(200);
+    const tools = (await catalog.json()).result.tools;
+    expect(tools.length === 5 && tools.every(tool => tool._meta.securitySchemes[0].type === 'oauth2')).toBe(true);
     return background;
   } finally { await context.close(); }
 }
@@ -229,4 +235,98 @@ export async function checkConnections({ browser, page, origin, width, generated
     // Playwright errors can include the full sensitive browser URL or POST.
     throw new Error('Controlled connector browser case failed: ' + phase + ' at ' + width);
   }
+}
+
+export async function enableFromSettings(page, origin, sibling, passed) {
+  const panel = page.getByRole('region', { name: 'MCP connections' });
+  const enable = panel.getByRole('button', { name: 'Enable OAuth' });
+  const resource = '/.well-known/oauth-protected-resource';
+  const metadata = '/.well-known/oauth-authorization-server';
+  for (const width of [390, 768, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme });
+      await expect(enable).toBeEnabled();
+      await expect(panel.getByText(origin, { exact: true })).toBeVisible();
+      expect(await fits(page)).toBe(true);
+    }
+    passed('portal.oauth_origin_preview', { width });
+  }
+  await page.emulateMedia({ colorScheme: 'light' });
+  expect((await page.request.get(origin + metadata)).status()).toBe(404);
+  const path = origin + listPath + '/enable';
+  const session = await page.context().newCDPSession(page);
+  const held = Promise.withResolvers(), committed = Promise.withResolvers();
+  let writes = 0, pausedRead, operationID, requestID, networkID;
+  // Playwright cannot attach raw wire headers to a request whose response was dropped.
+  const sameOrigin = new Set();
+  await session.send('Network.enable');
+  session.on('Network.requestWillBeSentExtraInfo', ({ requestId, headers }) => {
+    const fields = new Headers(headers);
+    if (fields.get('Origin') === origin && fields.get('Sec-Fetch-Site') === 'same-origin') sameOrigin.add(requestId);
+  });
+  // Pause responses so Chromium sends its real fetch metadata and session cookie.
+  await session.send('Fetch.enable', { patterns: [origin + listPath, path].map(urlPattern => ({ urlPattern, requestStage: 'Response' })) });
+  session.on('Fetch.requestPaused', async event => {
+    const requestId = event.requestId;
+    try {
+      if (event.request.url === path) {
+        writes++;
+        networkID = event.networkId;
+        requestID = event.responseHeaders?.find(header => header.name.toLowerCase() === 'x-request-id')?.value;
+        await session.send('Fetch.failRequest', { requestId, errorReason: 'Failed' });
+        committed.resolve(event.responseStatusCode);
+      } else if (!pausedRead) {
+        pausedRead = requestId;
+        const data = await session.send('Fetch.getResponseBody', { requestId });
+        const body = data.base64Encoded ? Buffer.from(data.body, 'base64').toString() : data.body;
+        held.resolve(event.responseStatusCode === 200 && JSON.parse(body).endpoint === '');
+      } else {
+        await session.send('Fetch.continueResponse', { requestId });
+      }
+    } catch (error) {
+      held.reject(error);
+      committed.reject(error);
+    }
+  });
+  try {
+    await panel.getByRole('button', { name: 'Refresh connections' }).click();
+    expect(await held.promise).toBe(true);
+    const sent = page.waitForRequest(path);
+    await enable.focus();
+    await page.keyboard.press('Enter');
+    const request = await sent;
+    expect(await committed.promise).toBe(204);
+    operationID = request.headers()['x-portal-operation-id'];
+    expect(!!operationID && !!requestID && request.postDataJSON().origin === origin).toBe(true);
+    expect(sameOrigin.has(networkID)).toBe(true);
+    const endpoint = panel.getByText(origin + '/mcp', { exact: true });
+    await expect(endpoint).toBeVisible();
+    await expect(panel.getByText(/response was lost/)).toBeVisible();
+    const received = page.waitForResponse(origin + listPath);
+    await session.send('Fetch.continueResponse', { requestId: pausedRead });
+    await (await received).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await expect(endpoint).toBeVisible();
+    await expect(enable).toHaveCount(0);
+    expect(writes).toBe(1);
+  } finally {
+    await session.detach();
+  }
+  const since = new Date().toISOString();
+  const firstRead = await page.request.get(sibling + resource + '/mcp', { headers: { Host: new URL(origin).host }, maxRedirects: 0 });
+  expect(firstRead.status()).toBe(200);
+  expect((await firstRead.json()).resource).toBe(origin + '/mcp');
+  const discoveryID = firstRead.headers()['x-request-id'];
+  expect(!!discoveryID && discoveryID !== requestID).toBe(true);
+  // Round the inclusive upper bound up to cover sub-millisecond broker timestamps.
+  const until = new Date(Date.now() + 1).toISOString();
+  const discovery = await page.request.get(origin + resource);
+  expect((await discovery.json()).authorization_servers).toEqual([origin]);
+  expect((await (await page.request.get(origin + metadata)).json()).issuer).toBe(origin);
+  const challenge = await page.request.post(origin + '/mcp', { data: { jsonrpc: '2.0', id: 1, method: 'ping' } });
+  expect(challenge.status()).toBe(401);
+  expect(challenge.headers()['www-authenticate']).toContain('resource_metadata="' + origin + resource + '/mcp"');
+  passed('portal.oauth_origin_live', { confirmed: true, writes, first_sibling_discovery: true, response_lost: true,
+    operation_id: operationID, request_id: requestID, discovery_request_id: discoveryID, since, until });
 }

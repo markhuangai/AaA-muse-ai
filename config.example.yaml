@@ -1,6 +1,7 @@
 server:
   listen: "0.0.0.0:8080"
-# Optional. Use one public HTTPS origin and preserve its Host at the proxy.
+# Optional. Settings → MCP connections can save this once and enable OAuth immediately.
+# Preserve the public Host at the proxy. Changes to an existing origin require a restart.
 # mcp-oauth:
 #   origin: "https://broker.example.com"
 management:
