@@ -107,7 +107,7 @@ func (r *Repository) routingStates(ctx context.Context, tx *sql.Tx, ref inferenc
 }
 
 func (r *Repository) withinRouting(ctx context.Context, ref inference.Ref, apply func(*inference.State) error) error {
-	return r.write(ctx, func(tx *sql.Tx) error {
+	return r.writeInference(ctx, ref, func(tx *sql.Tx) error {
 		if err := ownedHistory(ctx, tx, &ref); err != nil {
 			return err
 		}

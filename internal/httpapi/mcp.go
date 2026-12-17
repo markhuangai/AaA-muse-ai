@@ -80,18 +80,18 @@ func (h *Handler) newMCPHandler() http.Handler {
 		version = h.Service.Build().Version
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "aaa-muse-ai", Version: version}, nil)
-	mcp.AddTool(server, &mcp.Tool{Name: "ask_muse", Description: "Send an independent text prompt to Muse and wait for the answer."}, h.askMuse)
+	mcp.AddTool(server, &mcp.Tool{Meta: h.oauthMeta(), Name: "ask_muse", Description: "Send an independent text prompt to Muse and wait for the answer."}, h.askMuse)
 	mediaOutputSchema, err := jsonschema.For[mcpMediaResult](nil)
 	if err != nil {
 		panic(err)
 	}
 	// The raw handler validates the original integer and logs rejections before SDK schema coercion.
-	server.AddTool(&mcp.Tool{Name: "generate_wav", InputSchema: mcpMediaInputSchema, OutputSchema: mediaOutputSchema,
+	server.AddTool(&mcp.Tool{Meta: h.oauthMeta(), Name: "generate_wav", InputSchema: mcpMediaInputSchema, OutputSchema: mediaOutputSchema,
 		Description: "Submit a prompt for a WAV. Poll download_wav with the job ID every 60 seconds."}, h.generateMCPMedia("wav"))
-	server.AddTool(&mcp.Tool{Name: "generate_video", InputSchema: mcpMediaInputSchema, OutputSchema: mediaOutputSchema,
+	server.AddTool(&mcp.Tool{Meta: h.oauthMeta(), Name: "generate_video", InputSchema: mcpMediaInputSchema, OutputSchema: mediaOutputSchema,
 		Description: "Submit a prompt for an MP4. Poll download_video with the job ID every 60 seconds."}, h.generateMCPMedia("mp4"))
-	mcp.AddTool(server, &mcp.Tool{Name: "download_wav", Description: "Check a WAV job and get its temporary download link once ready."}, h.downloadMCPMedia("audio/wav"))
-	mcp.AddTool(server, &mcp.Tool{Name: "download_video", Description: "Check an MP4 job and get its temporary download link once ready."}, h.downloadMCPMedia("video/mp4"))
+	mcp.AddTool(server, &mcp.Tool{Meta: h.oauthMeta(), Name: "download_wav", Description: "Check a WAV job and get its temporary download link once ready."}, h.downloadMCPMedia("audio/wav"))
+	mcp.AddTool(server, &mcp.Tool{Meta: h.oauthMeta(), Name: "download_video", Description: "Check an MP4 job and get its temporary download link once ready."}, h.downloadMCPMedia("video/mp4"))
 	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
 		Stateless: true, JSONResponse: true, PropagateRequestCancellation: true, MaxRequestBodyBytes: MaxBodyBytes,
 	})
@@ -126,6 +126,9 @@ func (h *Handler) serveMCP(w *response, r *http.Request, logger *slog.Logger, ow
 		return
 	}
 	exchange := &mcpExchange{request: r.Context(), logger: logger, owner: owner, host: r.Host}
+	if access, ok := service.OAuthAccessFrom(r.Context()); ok {
+		exchange.host = strings.TrimPrefix(access.Issuer, "https://")
+	}
 	request := r.Clone(context.WithValue(r.Context(), mcpExchangeKey{}, exchange))
 	request.Header.Del("Authorization")
 	handler := h.mcpHandler
@@ -173,6 +176,9 @@ func (h *Handler) askMuse(ctx context.Context, _ *mcp.CallToolRequest, input mcp
 		Version: inference.Version, SubmissionID: input.Submission, TimeoutSeconds: 300,
 		Messages: []inference.Item{{Type: "message", Role: "user", Text: input.Prompt}}, Tools: []inference.Tool{},
 	})
+	if result := h.oauthToolError(l, err); result != nil {
+		return result, mcpAnswer{}, nil
+	}
 	if err != nil {
 		return nil, mcpAnswer{}, mcpFailure(l, err)
 	}
@@ -253,6 +259,9 @@ func (h *Handler) generateMCPMedia(format string) mcp.ToolHandler {
 			return mcpMediaFailure(l, errors.New("media_store_unavailable"))
 		}
 		data, err := h.Broker.SubmitPromptMedia(ctx, l, exchange.owner, input.Submission, format, input.Prompt, input.TimeoutSeconds)
+		if result := h.oauthToolError(l, err); result != nil {
+			return result, nil
+		}
 		if err != nil {
 			return mcpMediaFailure(l, err)
 		}
@@ -283,6 +292,9 @@ func (h *Handler) downloadMCPMedia(kind string) mcp.ToolHandlerFor[mcpJob, mcpMe
 			return nil, mcpMediaResult{}, mcpFailure(l, errors.New("media_store_unavailable"))
 		}
 		status, err := h.pollMedia(ctx, l, exchange.owner, input.ID, exchange.host, kind)
+		if result := h.oauthToolError(l, err); result != nil {
+			return result, mcpMediaResult{}, nil
+		}
 		if err != nil {
 			return nil, mcpMediaResult{}, mcpFailure(l, err)
 		}

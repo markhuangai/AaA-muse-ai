@@ -1,3 +1,4 @@
+import { checkConnections } from './mcp-connections.mjs';
 import { browserTransport } from './browser-transport.mjs';
 import { chromium, expect } from '@playwright/test';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -291,7 +292,7 @@ async function sessionDurationAndDeadline() {
 }
 
 async function clientKeyAndOriginFlows() {
-  const secure = await chromium.launch({ headless: true });
+  const secure = await chromium.launch({ headless: true, args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost'] });
   const saved = [];
   const [first, second] = fixture.key_origins;
   const open = async (width, origin) => {
@@ -358,6 +359,10 @@ async function clientKeyAndOriginFlows() {
         await expect(input).toHaveAttribute('type', 'password');
         await create('Manual client', supplied);
       }
+      await checkConnections({ browser: secure, page, origin: first, width, generated,
+        manual: width === 1440 ? saved.find(item => item.name === 'Manual client').key : null,
+        remember: (...values) => { secrets.push(...values); save('browser-session-secrets.json', secrets); },
+        privateStorage, passed });
       await privateStorage(page, context);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
       await screenshot(page, `client-keys-${width}.png`);

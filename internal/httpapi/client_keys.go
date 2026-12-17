@@ -38,7 +38,15 @@ func (h *Handler) createClientKey(w *response, r *http.Request, logger *slog.Log
 		failed(503, slog.LevelError, "client_key.persist_failed", "client_key_save_failed", "configuration", "key_file_unavailable", "failed")
 		return
 	}
-	if err := h.ClientKeys.Create(r.Context(), input.Name, config.Secret(input.Key)); err != nil {
+	err = h.ClientKeys.Create(r.Context(), input.Name, config.Secret(input.Key))
+	if h.ObserveOAuthKeys != nil {
+		// Even an uncertain directory sync may have changed the visible snapshot.
+		if observeErr := h.ObserveOAuthKeys(r.Context(), logger); observeErr != nil && err == nil {
+			failed(503, slog.LevelError, "client_key.persist_failed", "client_key_save_uncertain", "oauth_observe", "key_reconciliation_failed", "uncertain")
+			return
+		}
+	}
+	if err != nil {
 		failure := err.(*config.ClientKeyError)
 		switch failure.Code {
 		case "invalid_client_key":

@@ -22,6 +22,7 @@ const cases = {
     'portal.remembered_session_survives_broker_restart', 'portal.chromium_profile_relaunch',
     'portal.browser_session_check_retries_real_sqlite_outage', 'portal.no_browser_logout_timer',
     'portal.browser_request_deadline', 'portal.browser_client_keys_and_origins', 'portal.http_setup_explanation',
+    'portal.oauth_manual_key', 'portal.oauth_consent_light', 'portal.oauth_consent_dark', 'portal.oauth_connections_light', 'portal.oauth_connections_dark', 'portal.oauth_revocation_and_stale_poll',
   ],
   workers: [
     'runtime.identity', 'portal.workers_controlled_activity', 'portal.worker_server_expiry', 'portal.worker_role_and_shell_boundaries',
@@ -44,7 +45,7 @@ const cases = {
   ],
 };
 const viewportCases = {
-  shell: ['portal.browser_viewport'],
+  shell: ['portal.browser_viewport', 'portal.oauth_consent_light', 'portal.oauth_consent_dark', 'portal.oauth_connections_light', 'portal.oauth_connections_dark', 'portal.oauth_revocation_and_stale_poll'],
   workers: ['portal.worker_remote_task', 'portal.workers_empty', 'portal.worker_drawer_dismissal', 'portal.workers_actions',
     'portal.worker_offline_timer', 'portal.worker_ordering_and_uncertainty', 'portal.revocation_response_loss_and_stale_poll'],
   history: ['portal.history_empty', 'portal.history_nul_native_and_legacy', 'portal.history_text_tools_instructions_and_cancellation'],

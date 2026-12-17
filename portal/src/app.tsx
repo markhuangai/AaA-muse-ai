@@ -3,6 +3,7 @@ import { BUILD } from './api';
 import { PortalController, type View } from './controller';
 import { Workers } from './workers';
 import { Requests } from './history';
+import { MCPConnections } from './mcp-connections';
 import { ClientKeys } from './client-keys';
 import { Appearance } from './appearance';
 
@@ -61,6 +62,7 @@ export function Configuration({ controller, view }: { controller: PortalControll
       </div>
     </section>
     <ClientKeys controller={controller} view={view} />
+    <MCPConnections controller={controller} view={view} />
     <section className="settings-section" aria-labelledby="yaml-title">
       <div className="section-intro"><h2 id="yaml-title">Effective configuration</h2><p>Resolved values with defaults applied. Credentials are redacted.</p><span className="read-only">Read only</span><p className="scope-note">Edit general settings in config.yaml, then restart the service.</p></div>
       <div className="yaml-panel"><div className="file-heading"><span>config.yaml</span><span>{view.stale ? 'Stale snapshot' : settings ? 'Current snapshot' : 'Waiting for service'}</span></div><pre aria-label="Redacted effective YAML"><code>{settings?.effective_yaml ?? (view.loading ? 'Loading effective configuration…' : 'Configuration is unavailable. Use Refresh to retry.')}</code></pre></div>

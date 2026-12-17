@@ -1,5 +1,8 @@
 server:
   listen: "0.0.0.0:8080"
+# Optional. Use one public HTTPS origin and preserve its Host at the proxy.
+# mcp-oauth:
+#   origin: "https://broker.example.com"
 management:
   key: ""
 control-portal:

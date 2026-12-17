@@ -7,7 +7,7 @@ AaA-muse-ai is a self-hosted broker for using Muse from model clients. A managed
 
 - Use the OpenAI Chat Completions and Responses subsets for text and function tools, with JSON or buffered SSE. The model alias is `muse-ai`.
 - Create client keys, enroll workers, and inspect requests in the control portal.
-- Ask Muse a question or generate WAV and MP4 files from a Streamable HTTP MCP client at the broker's `/mcp` endpoint. Authenticate with a model-client key.
+- Ask Muse a question or generate WAV and MP4 files from a Streamable HTTP MCP client at the broker's `/mcp` endpoint. Authenticate with a model-client key or opt in to a revocable OAuth connection.
 
 ## Quick start
 
@@ -31,6 +31,26 @@ curl -fsS http://127.0.0.1:8080/readyz
 Serve the portal and API through your HTTPS reverse proxy. Sign in to the portal, open **Workers**, and paste the generated enrollment prompt into Muse as one message. Create a model-client key under **Settings → Client keys**. Point your client at the broker’s HTTPS `/v1` base URL. [Major-1 worker setup](worker/README.md)
 
 Existing hourly watchdogs keep their registered Muse schedule through a launcher update. Check the goal’s native cron readback and its diagnostic timestamps to verify the cadence. Live VM retention at five minutes remains unverified. [Worker updates and diagnostics](worker/README.md#updates)
+
+## MCP connector OAuth
+
+OAuth is off by default. To enable it, set `mcp-oauth.origin` to the broker's exact public HTTPS origin, without a path, query, or fragment. Use a trusted HTTPS reverse proxy that preserves the public Host and forwards `/mcp`, `/oauth/` and the OAuth discovery paths under `/.well-known/`. Do not capture OAuth query strings, request bodies, cookies, or redirect locations in proxy logs. Before upgrading existing installations, drain all broker processes that share the SQLite database, back up the database and configuration, and start the upgraded processes together. An upgrade or rollback is an operator action.
+
+1. In a compatible ChatGPT or Gemini custom connector, enter the broker's HTTPS `/mcp` URL.
+2. On the broker's consent page, verify the broker origin and connector destination. Enter a valid model-client key, review the five MCP tools and approve. Do not enter a management, portal, or worker credential. The original key is not sent to the connector.
+3. Open **Settings → MCP connections** to see the connection, its last accepted use and idle expiry, or to revoke it. Reconnect through the broker consent page after expiry or revocation.
+
+The connection expires after 720 hours without an accepted MCP tool call. Committed requests, accepted identical replays, and valid authorized media status polling count as use. Discovery, token refresh, rejected calls, tool listing, and direct key use do not. Refresh rotation does not extend the deadline. If a refresh response is lost and a spent refresh token is reused, the broker revokes the connection; reconnect rather than trying that token again.
+
+Revocation prevents future use of that connection. It does not cancel admitted work, invalidate another connection or the original key, or change an existing artifact link’s original ten-minute expiry. Revoking never starts a new download window. Connectors using the same underlying model-client key share that key's access to jobs and receipts; use distinct keys when you want to separate them. Direct model-client keys remain supported, and OAuth credentials are scoped to MCP, not the portal or direct APIs.
+
+OAuth requires a client-key name that contains no configured credential. A legacy key with a credential-bearing name still works for direct access, but cannot be linked through OAuth. Create a separate key with a non-sensitive name to connect. An existing OAuth binding is revoked if a later configuration makes its name unsafe. This does not rewrite legacy direct-key records or backups.
+
+For diagnosis, correlate the safe request or operation ID and grant ID with `oauth.exchange`, `oauth.activity`, `oauth.grant_changed` and rejection events in the broker's protected diagnostics. A refresh event alone is not evidence of use. If a grant was revoked, expired, or its source key changed, reconnect with an active key. Use one shared client-key configuration for sibling brokers. If a key change cannot be committed to an unavailable database, the broker that observed it rejects OAuth work until it can reconcile the changes, but continues to load valid changes for direct-key authentication. Other brokers and restarts share only committed invalidations: repair storage, keep the new valid configuration in place, and confirm revocation before restoring an earlier key or restarting. Never paste OAuth codes, tokens or client keys into a diagnostic report.
+
+If the broker reports a saturated reconciliation backlog after repeated configuration changes during a storage outage, OAuth stays closed on that process. Fix storage and confirm that affected grants and pending codes are invalidated before restarting or restoring an earlier credential. The broker does not silently discard observations or revoke unrelated grants to make room.
+
+Controlled connector fixtures are not live vendor qualification. Availability, setup screens, account eligibility, and refresh behavior depend on ChatGPT or Gemini. Successful OAuth setup does not qualify the Muse worker or guarantee that a vendor exposes all five tools on a given account.
 
 ## Qualification
 

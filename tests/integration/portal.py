@@ -8,6 +8,7 @@ import shutil
 import socket
 import subprocess
 import time
+import urllib.parse
 
 from service import require
 from worker_auth import WorkerAuth
@@ -266,18 +267,25 @@ class Portal(WorkerAuth):
 
         directory = self.root.resolve() / "shared-config"
         directory.mkdir(mode=0o700)
-        (directory / "config.yaml").write_text("".join(("# shared broker configuration\n", json.dumps(super().configuration()))))
         mount = "type=bind,source=" + str(directory) + ",target=/fixture"
         def set_owner(owner):
             self.run_tools("sh", "-ec", 'chmod 700 /fixture; chmod 600 /fixture/config.yaml; chown "$1" /fixture /fixture/config.yaml',
                            "fixture", owner, options=("--mount", mount))
         proxies = []
-        set_owner("10001:10001")
+        configured = False
         try:
+            # Reserve the public TLS origin before either broker reads its configuration.
+            for index in range(2):
+                proxies.append(TLSFixture(self, "http://127.0.0.1:1", "client-keys-tls-" + str(index)))
+            config = super().configuration()
+            config["mcp-oauth"] = {"origin": proxies[0].origin}
+            (directory / "config.yaml").write_text("# shared broker configuration\n" + json.dumps(config))
+            configured = True
+            set_owner("10001:10001")
             brokers = [self.launch(config_directory=directory) for _ in range(2)]
-            for index, (container, origin, _) in enumerate(brokers):
+            for proxy, (container, origin, _) in zip(proxies, brokers):
                 self.ready(container, origin)
-                proxies.append(TLSFixture(self, origin, "client-keys-tls-" + str(index)))
+                proxy.target = urllib.parse.urlsplit(origin)
             self.browser([proxy.origin for proxy in proxies])
             keys = json.loads((self.root / "browser-client-key-secrets.json").read_text())
             self.secrets.extend(item["key"] for item in keys)
@@ -304,7 +312,8 @@ class Portal(WorkerAuth):
         finally:
             for proxy in proxies:
                 proxy.close()
-            set_owner(str(os.getuid()) + ":" + str(os.getgid()))
+            if configured:
+                set_owner(str(os.getuid()) + ":" + str(os.getgid()))
 
 
 def source_identity():

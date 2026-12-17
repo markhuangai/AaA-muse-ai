@@ -1,4 +1,4 @@
-import { APIError, type API, type BrowserReport, type Settings } from '../src/api';
+import { APIError, type API, type BrowserReport, type MCPConnections, type Settings } from '../src/api';
 import type { System } from '../src/controller';
 import type { Worker, Enrollment, EnrollmentKind } from '../src/worker-api';
 import type { Execution, HistoryPage, RequestDetail, RequestSummary, TimelineEntry } from '../src/history-api';
@@ -86,6 +86,10 @@ export class TestAPI implements API {
   async createClientKey(name: string, key: string) { return this.createKeyWork(name, key); }
   async logout() { this.logoutCalls++; return this.logoutWork(); }
   async report(value: BrowserReport) { this.reports.push(value); return this.reportWork(value); }
+  async mcpConnections(_operation: string, _signal: AbortSignal): Promise<{ value: MCPConnections; requestID: string }> {
+    return { value: { endpoint: '', connections: [] }, requestID: 'list-connections' };
+  }
+  async revokeConnection(_id: string, _operation: string, _signal: AbortSignal) { return { requestID: 'revoke-connection' }; }
   async workers() { this.workersCalls++; return this.workersWork(); }
   async renameWorker(id: string, name: string) { return this.renameWork(id, name); }
   async revokeWorker(id: string) { return this.revokeWork(id); }

@@ -370,3 +370,10 @@ html:has(.worker-drawer:modal) { overflow: hidden; }
 .worker-remote-list li strong, .worker-remote-output { overflow-wrap: anywhere; }
 .worker-remote-list time { color: var(--muted); font-size: 12px; }
 .worker-remote-output pre { white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--rule); border-radius: 6px; }
+
+.mcp-panel { overflow-wrap: anywhere; }
+.mcp-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.mcp-actions .danger-action { margin-top: 0; }
+.mcp-list { margin: 0; padding: 0; list-style: none; }
+.mcp-list li { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--rule); }
+.mcp-list .identity-list > div { padding-block: 4px; }

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,11 +85,25 @@ func (f *ClientKeyFile) Refresh() error {
 
 func (f *ClientKeyFile) withKeys(keys map[string]Secret) (Config, error) {
 	next := *f.Current()
+	for name, key := range keys {
+		if key != next.ClientKeys[name] && ReservedOAuthCredential(string(key)) {
+			return Config{}, &Error{Field: "client-keys", Reason: "reserved_credential"}
+		}
+	}
 	next.ClientKeys = keys
 	return next, next.Validate()
 }
 
+// Reserve only the exact opaque OAuth formats on new assignments. Existing
+// manually configured keys still resolve before OAuth during authentication.
+var oauthCredential = regexp.MustCompile(`^m[arcsbx]_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$`)
+
+func ReservedOAuthCredential(value string) bool { return oauthCredential.MatchString(value) }
+
 func (f *ClientKeyFile) Create(ctx context.Context, name string, key Secret) error {
+	if ReservedOAuthCredential(string(key)) {
+		return &ClientKeyError{"client_key_conflict", "validate_input", "reserved_credential"}
+	}
 	if name == "" || len(name) > 100 || strings.TrimSpace(name) != name || strings.ContainsFunc(name, unicode.IsControl) ||
 		!usableBearerKey(key) || strings.Contains(name, "${") || strings.Contains(string(key), "${") || strings.Contains(name, string(key)) {
 		return &ClientKeyError{"invalid_client_key", "validate_input", "invalid_name_or_bearer_key"}

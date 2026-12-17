@@ -351,7 +351,7 @@ class TLSFixture:
                             # Expire liveness while leaving time for the final HTTP attempt to receive the broker's refusal.
                             time.sleep(max(0, delayed[1] - time.monotonic()))
                     headers = {key: self.headers[key] for key in ("Authorization", "Content-Type", "Cookie", "Host", "Origin", "Sec-Fetch-Site",
-                               "Accept", "MCP-Protocol-Version", "MCP-Method", "MCP-Name", "Mcp-Session-Id",
+                               "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Accept", "MCP-Protocol-Version", "MCP-Method", "MCP-Name", "Mcp-Session-Id",
                                "Forwarded", "X-Forwarded-Host",
                                "X-Request-Id", "X-Portal-Operation-Id", "X-Muse-Enrollment-Operation", "X-Muse-Enrollment-Attempt",
                                "X-Muse-Worker-Version", "X-Muse-Worker-Updater", "X-Muse-Worker-SHA256", "X-Muse-Interruption",
@@ -473,7 +473,10 @@ class TLSFixture:
                             return
                     client_io = True
                     self.send_response(response.status)
-                    for key in ("Content-Type", "X-Request-Id", "X-Muse-Service-Version", "X-Muse-Paired-Worker-SHA256", "Cache-Control", "Content-Security-Policy",
+                    oauth_headers = ("Pragma", "X-Frame-Options") if path.startswith("/oauth/") else ()
+                    if path == "/oauth/authorize" and response.status == 303:
+                        oauth_headers += ("Location",)
+                    for key in (*oauth_headers, "Content-Type", "X-Request-Id", "X-Muse-Service-Version", "X-Muse-Paired-Worker-SHA256", "Cache-Control", "Content-Security-Policy",
                                 "Referrer-Policy", "X-Content-Type-Options", "WWW-Authenticate", "Retry-After", "Allow", "Set-Cookie",
                                 "Content-Disposition", "Mcp-Session-Id"):
                         for value in response.headers.get_all(key, []):

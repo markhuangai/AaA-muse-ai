@@ -20,8 +20,9 @@ const shards = {
       'portal.remembered_session_survives_broker_restart', 'portal.chromium_profile_relaunch',
       'portal.browser_session_check_retries_real_sqlite_outage', 'portal.no_browser_logout_timer',
       'portal.browser_request_deadline', 'portal.browser_client_keys_and_origins', 'portal.http_setup_explanation',
+      'portal.oauth_manual_key', 'portal.oauth_consent_light', 'portal.oauth_consent_dark', 'portal.oauth_connections_light', 'portal.oauth_connections_dark', 'portal.oauth_revocation_and_stale_poll',
     ],
-    viewportCases: ['portal.browser_viewport'],
+    viewportCases: ['portal.browser_viewport', 'portal.oauth_consent_light', 'portal.oauth_consent_dark', 'portal.oauth_connections_light', 'portal.oauth_connections_dark', 'portal.oauth_revocation_and_stale_poll'],
   },
   workers: {
     suite: 'portal-workers', receipt: 'workers-receipt.json',

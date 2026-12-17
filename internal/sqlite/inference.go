@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"database/sql"
+	"github.com/markhuangai/AaA-muse-ai/internal/auth"
 	"github.com/markhuangai/AaA-muse-ai/internal/inference"
 	"github.com/markhuangai/AaA-muse-ai/internal/media"
 )
@@ -79,11 +80,39 @@ func resolveInference(ctx context.Context, tx *sql.Tx, ref *inference.Ref) error
 	return nil
 }
 
+// Both routing and ordinary admissions use BEGIN IMMEDIATE. Fence the exact
+// token after acquiring the writer lock, before any receipt or job access.
+// Rejection (including from apply or a later save) rolls activity back too.
+func (r *Repository) writeInference(ctx context.Context, ref inference.Ref, action func(*sql.Tx) error) error {
+	return r.write(ctx, func(tx *sql.Tx) error {
+		if attempt := ref.OAuth; attempt != nil {
+			access := attempt.Access
+			owner := access.Owner
+			principal := "media:" + owner
+			if ref.Admission {
+				principal = "client:" + owner
+				if ref.ClientID != owner || ref.Responses {
+					return auth.ErrOAuthAccess
+				}
+			}
+			if access.GrantID == "" || owner == "" || ref.Principal != principal {
+				return auth.ErrOAuthAccess
+			}
+			var err error
+			attempt.Activity, err = r.acceptOAuth(ctx, tx, access)
+			if err != nil {
+				return err
+			}
+		}
+		return action(tx)
+	})
+}
+
 func (r *Repository) WithinInference(ctx context.Context, ref inference.Ref, apply func(*inference.State) error) error {
 	if ref.Routing {
 		return r.withinRouting(ctx, ref, apply)
 	}
-	return r.write(ctx, func(tx *sql.Tx) error {
+	return r.writeInference(ctx, ref, func(tx *sql.Tx) error {
 		if err := ownedHistory(ctx, tx, &ref); err != nil {
 			return err
 		}
