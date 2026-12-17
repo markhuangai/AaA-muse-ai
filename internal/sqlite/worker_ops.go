@@ -121,6 +121,10 @@ func readControlAdmission(ctx context.Context, tx *sql.Tx, lane, owner string, n
 		return admission, inference.Reject("unsupported_worker_migration", 409)
 	}
 	admission.Contact = observed
+	admission.Management, err = readManagement(ctx, tx, owner)
+	if err != nil {
+		return admission, err
+	}
 	if lane == worker.AgentTask {
 		admission.Capability, err = workerCapability(ctx, tx, owner)
 		if err != nil {
@@ -142,6 +146,15 @@ func readControlAdmission(ctx context.Context, tx *sql.Tx, lane, owner string, n
 }
 
 func checkControlPair(ctx context.Context, record worker.ControlRecord) error {
+	if m, ok := worker.ManagementFrom(ctx); ok {
+		if !record.Management || record.Pair != m.Contact || record.Checker != m.Hook || (record.Kind != "" && record.Kind != worker.Doctor) {
+			return inference.Reject("management_assignment_mismatch", 409)
+		}
+		return nil
+	}
+	if record.Management {
+		return inference.Reject("management_route_required", 409)
+	}
 	pair, paired := inference.PairedHook(ctx)
 	if !paired {
 		return inference.Reject("update_required", 426)
@@ -175,6 +188,12 @@ func (r *Repository) WithinWorkerControl(ctx context.Context, ref worker.Control
 				return err
 			}
 			if ref.Credential != nil {
+				if m, ok := worker.ManagementFrom(ctx); ok {
+					if _, err = verifyManagement(ctx, tx, workerID, m); err != nil {
+						return err
+					}
+					principal = "management-" + principal
+				}
 				if err := checkControlPair(ctx, record); err != nil {
 					return err
 				}
@@ -199,6 +218,17 @@ func (r *Repository) WithinWorkerControl(ctx context.Context, ref worker.Control
 			}
 		}
 		admission := worker.ControlAdmission{Now: now}
+		if ref.Pickup {
+			m, ok := worker.ManagementFrom(ctx)
+			if !ok {
+				return inference.Reject("management_route_required", 409)
+			}
+			var e error
+			admission, e = managementPickup(ctx, tx, workerID, m, now)
+			if e != nil {
+				return e
+			}
+		}
 		if ref.ItemID == "" {
 			var err error
 			admission, err = readControlAdmission(ctx, tx, ref.Lane, workerID, now)
@@ -214,7 +244,7 @@ func (r *Repository) WithinWorkerControl(ctx context.Context, ref worker.Control
 		if err = saveControl(ctx, tx, ref.Lane, record); err != nil {
 			return err
 		}
-		if ref.Credential != nil {
+		if ref.Credential != nil && !record.Management {
 			if _, err := tx.ExecContext(ctx, "UPDATE aaa_workers SET last_contact_at=?2 WHERE id=?1", workerID, now.UnixMicro()); err != nil {
 				return err
 			}

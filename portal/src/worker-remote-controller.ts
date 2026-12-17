@@ -26,6 +26,7 @@ const empty = (workerID = '', uncertain = false): WorkerRemoteView => ({ workerI
   upgradePrompt: '', upgradeMessage: '' });
 
 const errors = new Map([
+  ['management_installation_changed', 'The installation changed. Refresh workers and review the new target.'],
   ['worker_revoked', 'Worker access was revoked. Refresh workers.'],
   ['unsupported_worker_migration', 'This worker needs managed-hook enrollment.'],
   ['worker_update_required', 'Wait for the worker to finish updating to the paired release.'],
@@ -50,7 +51,8 @@ export class WorkerRemoteController {
   #detailSequence: Entries<number> = { ops: 0, 'agent-tasks': 0 };
   #promptSequence = 0;
   #lastGood: number | null = null;
-  #uncertain = new Set<string>();
+  #uncertain = new Map<string, { lane: ControlLane; submission: string; cancelID: string; kind?: unknown; timeout?: unknown }>();
+  get session() { return this.#session; }
   #abort = new AbortController();
   #poll = () => {};
   #expiry = () => {};
@@ -62,7 +64,6 @@ export class WorkerRemoteController {
 
   select(workerID: string) {
     if (this.#view.workerID === workerID) return;
-    if (this.#view.pending) this.#uncertain.add(this.#view.workerID);
     this.#selection++;
     this.#abort.abort();
     this.#abort = new AbortController();
@@ -126,10 +127,16 @@ export class WorkerRemoteController {
       this.#lastGood = this.system.now();
       this.#expiry();
       this.#expiry = this.system.schedule(() => this.expired(), 60_000);
-      if (reconcile) this.#uncertain.delete(workerID);
+      const unknown = this.#uncertain.get(workerID);
+      if (unknown && reconcile) {
+        const page = results[lanes.indexOf(unknown.lane)].value.items;
+        if (page.some(item => unknown.cancelID ? item.id === unknown.cancelID && item.cancel_submission_id === unknown.submission :
+          item.submission_id === unknown.submission && item.kind === unknown.kind &&
+          (typeof unknown.timeout !== 'number' || Date.parse(item.deadline_at) - Date.parse(item.created_at) === unknown.timeout * 1000))) this.#uncertain.delete(workerID);
+      }
       const details = this.#view.details;
       this.change({ stale: false, uncertain: this.#uncertain.has(workerID), items: { ops: results[0].value.items, 'agent-tasks': results[1].value.items },
-        ...(reconcile ? { message: 'Recent worker activity refreshed.', requestID: results[0].requestID, operationID: operation } : {}) });
+        ...(reconcile ? { message: this.#uncertain.has(workerID) ? 'Outcome unknown. The original request has no matching receipt yet.' : 'Recent worker activity refreshed.', requestID: results[0].requestID, operationID: operation } : {}) });
       for (const lane of lanes) {
         const detail = details[lane];
         if (detail && isActive(detail)) void this.detail(lane, detail.id);
@@ -199,12 +206,14 @@ export class WorkerRemoteController {
     const operation = this.system.id();
     const submission = this.system.id();
     const started = this.system.now();
+    this.#uncertain.set(workerID, { lane, submission, cancelID, kind: payload.kind, timeout: payload.timeout_seconds });
     this.change({ pending: true, loading: false, message: '', operationID: operation, requestID: '' });
     try {
       const result = cancelID ? await this.api.cancel(workerID, lane, cancelID, submission, operation, this.#abort.signal) :
         await this.api.submit(workerID, lane, payload, submission, operation, this.#abort.signal);
       if (!this.current(selection)) return false;
       this.#accepted = sequence;
+      this.#uncertain.delete(workerID);
       const previous = this.#view.items[lane].filter(item => item.id !== result.value.id);
       const details = this.#view.details;
       const detail = details[lane];
@@ -217,8 +226,8 @@ export class WorkerRemoteController {
       const failure = error instanceof APIError ? error : new APIError('request_failed');
       if (failure.status === 401) { this.denied(failure.requestID, operation); return false; }
       const rejected = failure.status >= 400 && failure.status < 500;
-      if (!rejected) {
-        this.#uncertain.add(workerID);
+      if (rejected) this.#uncertain.delete(workerID);
+      else {
         this.report(readCause(failure), operation, failure.requestID, sequence, started);
       }
       this.change({ stale: true, uncertain: !rejected, requestID: failure.requestID,

@@ -240,6 +240,13 @@ func (r *Repository) WithinPull(ctx context.Context, credential [32]byte, input 
 				observations.Update = updateObservation{timing.Update.ScheduledAt, *timing.Update.ObservedAt}
 			}
 			if pairedHook && !contact.Incompatible {
+				if input.Checker == "aaa-muse-worker-"+workerID && input.VerifyHookStart {
+					if _, err = tx.ExecContext(ctx, `INSERT INTO aaa_worker_management_pairs(worker_id,hook,version,digest)
+                    VALUES(?1,?2,?3,?4) ON CONFLICT(worker_id) DO UPDATE SET hook=excluded.hook,version=excluded.version,digest=excluded.digest
+                    WHERE hook<>excluded.hook OR version<>excluded.version OR digest<>excluded.digest`, workerID, input.Checker, pair.Version, pair.Digest); err != nil {
+						return err
+					}
+				}
 				timing.Capability, timing.CapabilityChanged, err = recordWorkerCapability(ctx, tx, workerID, input.AgentTasks, input.ScheduledAt, now, true)
 				if err != nil {
 					return err

@@ -12,6 +12,10 @@ export interface DiagnosticFilters {
   cursor?: string;
 }
 export interface ControlItem {
+  submission_id?: string;
+  cancel_submission_id?: string;
+  seen_at?: string;
+  management?: boolean;
   id: string;
   worker_id: string;
   kind?: OpKind;
@@ -38,6 +42,9 @@ export function isControlItem(value: unknown): value is ControlItem {
   return object(value) && identifier(value.id) && identifier(value.worker_id) &&
     (value.kind === undefined || ['doctor', 'diagnostics_export', 'retry_update'].includes(String(value.kind))) &&
     ['queued', 'claimed', 'running', 'succeeded', 'completed', 'failed', 'refused', 'cancelled', 'interrupted'].includes(String(value.state)) &&
+    (value.seen_at === undefined || date(value.seen_at)) &&
+    (value.management === undefined || typeof value.management === 'boolean') &&
+    [value.submission_id, value.cancel_submission_id].every(field => field === undefined || typeof field === 'string') &&
     typeof value.held === 'boolean' && date(value.created_at) && date(value.deadline_at) &&
     typeof value.remote_outcome === 'string' && [value.title, value.reason, value.reason_message, value.prompt].every(field => field === undefined || typeof field === 'string');
 }

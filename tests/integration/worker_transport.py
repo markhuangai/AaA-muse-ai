@@ -70,7 +70,7 @@ printf '%s\n' 'Usage: {percent}% of free weekly limit.' 'Weekly limit resets Nov
 
     def remote_operations(self, worker):
         doctor = self.worker_control(worker, "ops", {"protocol_version": 1, "submission_id": "controlled-doctor", "kind": "doctor"})
-        require(self.tick(worker)["outcome"] == "worker_op_settled", "doctor emitted a wake or failed to settle")
+        require(self.tick(worker)["outcome"] == "idle", "doctor emitted a wake or failed to settle")
         doctor = self.worker_control(worker, "ops/" + doctor["id"])
         require(doctor["state"] == "succeeded" and doctor["result"]["state_permissions"] == "verified" and
                 int(doctor["result"]["available_bytes"]) > 0, "doctor did not inspect the packed worker")

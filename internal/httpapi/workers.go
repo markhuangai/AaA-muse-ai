@@ -27,7 +27,7 @@ func routeFor(path string) (string, string) {
 		return route, id
 	}
 	switch path {
-	case oauthRegister, oauthToken, oauthRevoke, oauthAuthorize, oauthMetadata, oauthResource, oauthResourceRoot, oauthConnections, oauthEnable:
+	case managementCheck, managementPickup, oauthRegister, oauthToken, oauthRevoke, oauthAuthorize, oauthMetadata, oauthResource, oauthResourceRoot, oauthConnections, oauthEnable:
 		return path, ""
 	case "/api/v1/portal/login", "/api/v1/portal/logout", "/api/v1/portal/session", "/api/v1/portal/settings", "/api/v1/portal/events", "/api/v1/portal/client-keys":
 		return path, ""
@@ -80,7 +80,7 @@ func routeAllowHeader(route string) string {
 		return "GET, POST"
 	case oauthRegister, oauthToken, oauthRevoke, oauthDisconnect, oauthEnable:
 		return http.MethodPost
-	case opCancelRoute, taskCancelRoute, workerOpResult, taskBindRoute, taskStartRoute, taskPresenceRoute, taskResultRoute, taskInterruptRoute:
+	case managementCheck, managementPickup, opCancelRoute, taskCancelRoute, workerOpResult, taskBindRoute, taskStartRoute, taskPresenceRoute, taskResultRoute, taskInterruptRoute:
 		return http.MethodPost
 	case mediaJobs, mediaTrials, mcpRoute:
 		return http.MethodPost

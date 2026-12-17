@@ -355,7 +355,7 @@ class TLSFixture:
                                "Forwarded", "X-Forwarded-Host",
                                "X-Request-Id", "X-Portal-Operation-Id", "X-Muse-Enrollment-Operation", "X-Muse-Enrollment-Attempt",
                                "X-Muse-Worker-Version", "X-Muse-Worker-Updater", "X-Muse-Worker-SHA256", "X-Muse-Interruption",
-                               "X-Muse-Worker-Start-Proof", "X-Muse-Worker-Hook-Proof", "X-Muse-Worker-Agent-Tasks",
+                               "X-Muse-Management-Hook", "X-Muse-Worker-Start-Proof", "X-Muse-Worker-Hook-Proof", "X-Muse-Worker-Agent-Tasks",
                                "X-Muse-Worker-Model-Report", "X-Muse-Worker-Weekly-Usage", "X-Muse-Media-Jobs", "X-Muse-Prompt-Wav",
                                "X-Muse-Artifact-Sha256", "X-Muse-Artifact-Size", "X-Muse-Connection-Id", "X-Muse-Connection-Generation",
                                "X-Muse-Generation", "X-Muse-Lease-Id") if key in self.headers}
@@ -476,7 +476,7 @@ class TLSFixture:
                     oauth_headers = ("Pragma", "X-Frame-Options") if path.startswith("/oauth/") else ()
                     if path == "/oauth/authorize" and response.status == 303:
                         oauth_headers += ("Location",)
-                    for key in (*oauth_headers, "Content-Type", "X-Request-Id", "X-Muse-Service-Version", "X-Muse-Paired-Worker-SHA256", "Cache-Control", "Content-Security-Policy",
+                    for key in (*oauth_headers, "X-Muse-Management-Protocol", "Content-Type", "X-Request-Id", "X-Muse-Service-Version", "X-Muse-Paired-Worker-SHA256", "Cache-Control", "Content-Security-Policy",
                                 "Referrer-Policy", "X-Content-Type-Options", "WWW-Authenticate", "Retry-After", "Allow", "Set-Cookie",
                                 "Content-Disposition", "Mcp-Session-Id"):
                         for value in response.headers.get_all(key, []):

@@ -340,6 +340,34 @@ func decideControlUpdate(ctx context.Context, tx *sql.Tx, now time.Time, owner s
 	if err != nil {
 		return nil, false, err
 	}
+	if !held && contact.Version != "" {
+		saved, err := readWorkerUpdate(ctx, tx, owner)
+		if err != nil {
+			return nil, false, err
+		}
+		if !saved.Active() && saved.State != "offered" {
+			m, err := readManagement(ctx, tx, owner)
+			if err != nil {
+				return nil, false, err
+			}
+			c := contact
+			c.Incompatible = false
+			if m != nil && m.Pair == c && m.Tasks && pull.AgentTasks && now.Sub(m.Checked) < time.Minute {
+				task, err := waitingManagementTask(ctx, tx, owner, now, c)
+				if err != nil || task != "" {
+					timing.Update = saved
+					return nil, false, err
+				}
+			}
+		}
+	}
+	if retry != nil && !contact.Incompatible && retry.Pair.Version != "" && (retry.Pair.Version != contact.Version || retry.Pair.Digest != contact.Digest || retry.Pair.Contract != contact.Contract) {
+		if err := finishRetryUpdate(ctx, tx, retry, "failed", "update_target_changed", nil, now); err != nil {
+			return nil, false, err
+		}
+		timing.UpdateOp = &retry.ControlItem
+		retry = nil
+	}
 	if retry != nil && contact.Incompatible && !held {
 		offer, err := forceRetryUpdate(ctx, tx, now, owner, pull, contact, broker, retry, timing)
 		if err != nil || offer != nil {
@@ -384,6 +412,13 @@ func forceRetryUpdate(ctx context.Context, tx *sql.Tx, now time.Time, owner stri
 	}
 	if err != nil || target == nil {
 		return nil, err
+	}
+	if retry.Pair.Version != "" && (retry.Pair.Version != target.Version || retry.Pair.Digest != target.SHA256 || retry.Pair.Contract != target.Contract) {
+		if err = finishRetryUpdate(ctx, tx, retry, "failed", "update_target_changed", nil, now); err != nil {
+			return nil, err
+		}
+		timing.UpdateOp = &retry.ControlItem
+		return nil, nil
 	}
 	if !target.Advances(contact) {
 		reason := "update_requires_newer_pair"

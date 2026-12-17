@@ -20,7 +20,7 @@ RUNTIME_EXECUTABLE = "usr/local/bin/service"
 DIAGNOSTICS = "/var/lib/aaa-muse-ai/diagnostics"
 SQLITE_STATE = "/var/lib/aaa-muse-ai/state"
 SQLITE_FILE = SQLITE_STATE + "/broker.sqlite3"
-SQLITE_SCHEMA = 7
+SQLITE_SCHEMA = 8
 SQLITE_FIXTURE_SETTINGS = "PRAGMA foreign_keys=ON;\nPRAGMA synchronous=FULL;\n"
 LABEL = "io.aaa-muse.test-owner"
 PORTAL_ASSET = re.compile(r"assets/.+-[A-Za-z0-9_-]{8,}\.(?:js|css|woff2|woff|svg)")

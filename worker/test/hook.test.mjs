@@ -443,7 +443,7 @@ test('a doctor grant runs on the quiet hook and replays saved bytes after a lost
   assert.equal(await f.state.read('hook-op.json'), undefined);
 });
 
-test('task binding and started abort retain exact journals until their replies and settlement', async t => {
+for (const management of [false, true]) test('task binding and started abort retain journals, management=' + management, async t => {
   const f = await setup(t);
   await f.state.write('installation.json', JSON.stringify({ worker_id: ID, launcher: '/installed/worker', detector: '/private/detector.sh', package_sha256: pin }));
   const hs = new HookSetup(f.worker, {});
@@ -453,17 +453,27 @@ test('task binding and started abort retain exact journals until their replies a
   const grant = { id: JOB, operation_id: JOB, claim_id: 'task-claim', generation: 1,
     claimed_at: new Date().toISOString(), deadline_at: new Date(Date.now() + 120_000).toISOString() };
   const attempts = {};
+  if (management) await (await f.state.child('management')).write('exchange.json', JSON.stringify({
+    invocation_id: 'first-pull', task_id: JOB, pin,
+  }));
+  const reply = data => {
+    const response = hookReply(data);
+    if (management) response.headers.set('X-Muse-Management-Protocol', '1');
+    return response;
+  };
   f.broker.override = call => {
+    assert.equal(call.path.includes('/management/v1/'), management);
     const stage = call.path.split('/').at(-1);
     (attempts[stage] ??= []).push(call.options.body);
-    if (['pull', 'bind', 'start', 'result'].includes(stage) && attempts[stage].length === 1) throw new Error('controlled reply loss');
+    if (['pull', 'pickup', 'bind', 'start', 'result'].includes(stage) && attempts[stage].length === 1) throw new Error('controlled reply loss');
     switch (stage) {
-      case 'pull': return hookReply({ job: null, agent_task: grant });
-      case 'bind': return hookReply({ task_id: JOB, claim_id: grant.claim_id, invocation_id: call.input.invocation_id });
-      case 'start': return hookReply({ id: JOB, worker_id: ID, claim: grant, state: 'running',
+      case 'pickup': return reply(grant);
+      case 'pull': return reply({ job: null, agent_task: grant });
+      case 'bind': return reply({ task_id: JOB, claim_id: grant.claim_id, invocation_id: call.input.invocation_id });
+      case 'start': return reply({ id: JOB, worker_id: ID, claim: grant, state: 'running',
         prompt: 'Inspect the authorized fixture', started_at: new Date().toISOString(), deadline_at: grant.deadline_at });
-      case 'result': return hookReply({ id: JOB, held: true, state: 'refused' });
-      case 'interrupt': return hookReply({ id: JOB, held: false, state: 'refused' });
+      case 'result': return reply({ id: JOB, held: true, state: 'refused' });
+      case 'interrupt': return reply({ id: JOB, held: false, state: 'refused' });
       default: throw new Error('unexpected route ' + stage);
     }
   };
@@ -472,7 +482,9 @@ test('task binding and started abort retain exact journals until their replies a
   await assert.rejects(f.runner.check(env('first-bind')), /broker_unreachable/);
   f.advance(15_000);
   assert.equal(await f.runner.check(env('final-binding')), 'background_task');
-  assert.equal(attempts.pull[0], attempts.pull[1]);
+  const pickup = management ? attempts.pickup : attempts.pull;
+  assert.equal(pickup[0], pickup[1]);
+  assert.equal(f.actions.filter(action => action.kind === 'wake').length, 1);
   assert.equal(attempts.bind[0], attempts.bind[1]);
   assert.equal(attempts.bind.length, 3);
   const wake = f.actions[0].payload;
@@ -586,4 +598,183 @@ test('task presence and watchdog preserve overdue tasks and stalled operations',
   assert(await f.state.read('hook-task.json'));
   assert.equal(f.broker.calls.length, 1);
   assert.equal(JSON.parse(f.broker.calls[0].options.body).hold_reason, 'native_observation_pending');
+});
+
+test('management reports a stalled pull under work locks and replays its exact private result', async t => {
+  const { checkManagement } = await import('../dist/management.js');
+  const f = await setup(t);
+  const pending = JSON.stringify({ pending: { scheduled_at: new Date().toISOString(), private_fixture: 'excluded-content' } });
+  await f.state.write('cron-tick.json', pending);
+  await f.state.write('hook-update-health.json', JSON.stringify({ cause: 'archive_digest_mismatch' }));
+  await f.state.write('hook-tick-health.json', JSON.stringify({ failed_lock: 'capture', failed_phase: 'worker.http_exchange' }));
+  const locks = [await f.state.lock('hook'), await f.state.lock('cron'), await f.logger.capture.state.lock('capture')];
+
+  const io = { network: f.net, stderr: line => f.output.push(line), env: env('first') };
+  const deliveries = [];
+  f.broker.override = call => {
+    assert.equal(call.options.headers['X-Muse-Management-Hook'], hookID);
+    const data = JSON.parse(call.options.body);
+    let reply;
+    if (call.path.endsWith('/management/v1/check')) {
+      assert.equal(data.blocker, 'pending_pull');
+      reply = { worker_id: ID, sequence: data.sequence, doctor: { id: EXP, operation_id: EXP, claim_id: 'doctor-' + EXP,
+        kind: 'doctor', generation: 1, claimed_at: new Date().toISOString(), deadline_at: new Date(Date.now() + 30000).toISOString() } };
+    } else {
+      assert.equal(call.path, '/api/v1/worker/hook/management/v1/ops/' + EXP + '/result');
+      deliveries.push(call.options.body);
+      if (deliveries.length === 1) throw new Error('lost receipt');
+      reply = { id: EXP, held: false };
+    }
+    const response = hookReply(reply, 200, '1.3.0', 'c'.repeat(64));
+    response.headers.set('X-Muse-Management-Protocol', '1');
+    return response;
+  };
+  await assert.rejects(checkManagement(f.state, io, pin));
+  await checkManagement(f.state, { ...io, env: env('second') }, pin);
+  for (const release of locks) await release();
+  assert.equal(deliveries.length, 2);
+  assert.equal(deliveries[0], deliveries[1]);
+  const report = JSON.parse(deliveries[0]).result;
+  assert.equal(report.failed_lock, 'capture');
+  assert.equal(report.failed_phase, 'worker.http_exchange');
+  assert.equal(report.last_failure, 'archive_digest_mismatch');
+  assert.equal(report.blocker, 'pending_pull');
+  assert.deepEqual(report.observed_locks, ['hook', 'cron', 'capture']);
+  assert.equal(report.required_version, '1.3.0');
+  assert.equal(report.pending_since, JSON.parse(pending).pending.scheduled_at);
+  assert(!deliveries[0].includes('excluded-content') && !deliveries[0].includes(KEY));
+  assert.equal(await f.state.read('cron-tick.json'), pending);
+  assert.equal(f.actions.length, 0);
+});
+
+test('candidate handover needs a successful negotiated probe and leaves the old journal intact', async t => {
+  const { checkManagement } = await import('../dist/management.js');
+  const f = await setup(t);
+  const storage = await f.state.child('management');
+  const original = JSON.stringify({ sequence: 7, pin: 'b'.repeat(64) });
+  await storage.write('exchange.json', original);
+  const io = { network: f.net, stderr: line => f.output.push(line), env: env('candidate') };
+  let promoted = 0;
+  const probe = () => checkManagement(f.state, io, pin, async () => { promoted++; }, true);
+  f.broker.override = () => { throw new Error('lost reply'); };
+  await assert.rejects(probe());
+  f.broker.override = () => hookReply({ worker_id: ID, sequence: 8 });
+  await assert.rejects(probe(), /unsupported_management_contract/);
+  assert.equal(promoted, 0);
+  f.broker.override = call => {
+    assert.equal(JSON.parse(call.options.body).probe, true);
+    const response = hookReply({ worker_id: ID, sequence: 8 });
+    response.headers.set('X-Muse-Management-Protocol', '1');
+    return response;
+  };
+  await probe();
+  assert.equal(promoted, 1);
+  assert.equal(await storage.read('exchange.json'), original);
+});
+
+for (const failure of ['capture', 'cron', 'lost_reply']) test('committed start remains held after ' + failure, async t => {
+  const { execute } = await import('../dist/cli.js');
+  const f = await setup(t);
+  const io = { files: fs, system: f.state.sys, network: f.net, env: {}, home: () => f.state.root, nodeVersion: process.version,
+    metadata: async () => ({}), stderr: line => f.output.push(line), stdout: () => assert.fail('failed start exposed a brief') };
+  let release, starts = 0;
+  f.broker.override = async call => {
+    if (call.path.endsWith('/pull')) return hookReply({ job: jobGrant() });
+    if (call.path.endsWith('/jobs/' + JOB + '/start')) {
+      starts++;
+      if (failure === 'lost_reply') throw Object.assign(new Error('lost response'), { code: 'ECONNRESET' });
+      const state = failure === 'capture' ? f.logger.capture.state : f.state;
+      release = await state.lock(failure);
+      f.state.sys.wait = async () => f.advance(10001);
+      return hookReply(claimed({ lease_id: claimID, native_job_id: hookID, launch_id: call.input.launch_id,
+        connection_id: '', connection_generation: 0, started_at: new Date().toISOString() }));
+    }
+  };
+  await f.runner.check(env('start'));
+  const launch = f.actions[0].payload.launch_id;
+  assert.equal(await execute(['hook-start', '--state-dir', f.state.root, '--launch-id', launch, '--run-id', 'event-hook:start'], io), 1);
+  await release?.();
+  const event = f.output.map(line => JSON.parse(line)).find(record =>
+    record.msg === (failure === 'capture' ? 'worker.capture_failed' : 'worker.command_failed'));
+  assert.equal(event.command, 'hook-start');
+  assert.equal(event.phase, failure === 'cron' ? 'save_brief' : failure === 'capture' ? 'capture' : 'start_exchange');
+  assert.equal(event.worker_id, ID);
+  assert.equal(event.operation_id, EXP);
+  assert.equal(event.claim_id, claimID);
+  assert.equal(event.generation, 1);
+  assert.equal(event.launch_id, launch);
+  assert.equal(event.job_id, JOB);
+  if (failure !== 'lost_reply') {
+    assert.equal(event.lock, failure);
+    assert.equal(event.wait_budget_ms, 10000);
+    assert.equal(event.cause, 'state_lock_timeout');
+  }
+  assert(!f.output.some(line => line.includes(KEY) || line.includes('client-only request') || line.includes('read_file')));
+  await assert.rejects(f.runner.start(launch, 'event-hook:start'), /work_already_started/);
+  await assert.rejects(f.runner.abort(launch, 'event-hook:start', 'execution_failed'), /hook_abort_uncertain/);
+  const claim = JSON.parse(await f.state.read('cron-claim.json'));
+  assert(claim.start_requested_at && !claim.brief && !claim.failure);
+  assert.equal(starts, 1);
+});
+
+test('an unresolved poll precedes recovery pickup and an unverified prompt cannot wake', async t => {
+  const f = await setup(t);
+  const storage = await f.state.child('management');
+  const announce = invocation_id => storage.write('exchange.json', JSON.stringify({ task_id: JOB, invocation_id, pin }));
+  const requests = [];
+  f.broker.override = call => {
+    requests.push(call.options.body);
+    if (requests.length === 1) throw new Error('lost empty reply');
+    return hookReply({ job: null }, 200, '1.3.0', 'c'.repeat(64));
+  };
+  await assert.rejects(f.runner.check(env('old')), /broker_unreachable/);
+  await announce('retry');
+  f.advance(15000);
+  assert.equal(await f.runner.check(env('retry')), 'idle');
+  assert.equal(requests[0], requests[1]);
+  await announce('unverified');
+  f.advance(15000);
+  await assert.rejects(f.runner.check(env('unverified')), /hook_prompt_unverified/);
+  assert.equal(requests.length, 2);
+  assert(f.actions.every(action => action.kind === 'silent'));
+});
+
+for (const afterRename of [false, true]) test('restart uses a complete management entry after interruption, renamed=' + afterRename, async t => {
+  const { promoteManagement } = await import('../dist/management.js');
+  const { State } = await import('../dist/state.js');
+  const { launcherScript } = await import('../dist/install-io.js');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const f = await setup(t);
+  const bin = await f.state.child('bin');
+  const launcher = 'aaa-muse-worker', manager = launcher + '.management';
+  const setupIO = { node: process.execPath };
+  const io = { env: env('handover'), network: f.net, stderr: line => f.output.push(line) };
+  const install = async (name, digest) => {
+    const dist = join(f.state.root, 'releases', 'bundle.' + name, 'package', 'dist');
+    await fs.mkdir(dist, { recursive: true, mode: 0o700 });
+    setupIO.entry = join(dist, 'main.js');
+    await fs.writeFile(setupIO.entry, "process.stdout.write('" + name + ":' + process.argv[2])");
+    await bin.write(launcher, launcherScript(process.execPath, setupIO.entry, f.state.root), 0o700);
+    await f.state.write('installation.json', JSON.stringify({ root: f.state.root, worker_id: ID,
+      launcher: bin.path(launcher), ...setupIO, package_version: VERSION, package_sha256: digest }));
+    f.broker.override = call => {
+      const response = hookReply({ worker_id: ID, sequence: JSON.parse(call.options.body).sequence }, 200, VERSION, digest);
+      response.headers.set('X-Muse-Management-Protocol', '1');
+      return response;
+    };
+  };
+  await install('old', pin);
+  await promoteManagement(f.state, io, setupIO);
+  await install('new', 'c'.repeat(64));
+  const interrupted = new State(f.state.root, { ...fs, async rename(from, to) {
+    if (to !== bin.path(manager)) return fs.rename(from, to);
+    if (afterRename) await fs.rename(from, to);
+    throw new Error('controlled interruption');
+  } }, f.state.sys);
+  await promoteManagement(interrupted, io, setupIO);
+  const run = async () => (await promisify(execFile)(bin.path(manager))).stdout;
+  assert.equal(await run(), (afterRename ? 'new' : 'old') + ':management-check');
+  await promoteManagement(new State(f.state.root), io, setupIO);
+  assert.equal(await run(), 'new:management-check');
 });

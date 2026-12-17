@@ -65,7 +65,7 @@ export class CronUpdate {
 
   private async idle() {
     requireValue(!(await this.read('cron-claim.json')) && !(await this.read('cron-tick.json'))?.pending &&
-      !(await this.read('hook-op.json')) && !(await this.read('hook-task.json')), 'update_worker_has_pending_work');
+      !(await this.read('management-pickup.json')) && !(await this.read('hook-op.json')) && !(await this.read('hook-task.json')), 'update_worker_has_pending_work');
   }
 
   private async newAttempt(installation: ObjectValue, id: string, target: ObjectValue): Promise<ObjectValue> {
@@ -140,6 +140,7 @@ export class CronUpdate {
 
     if (attempt.stage === 'starting') {
       try {
+        await this.idle();
         const receipt = await report('begin', previousDigest);
         attempt.attempt = receipt.data.attempt;
       } catch (error) {
@@ -181,6 +182,7 @@ export class CronUpdate {
     }
     if (attempt.stage !== 'failed') {
       try {
+        await this.idle();
         await report('activate', previousDigest);
       } catch (error) {
         if (!(error instanceof Failure && ['update_target_changed', 'mixed_broker_releases', 'release_digest_conflict'].includes(String(error.fields.reason)))) throw error;

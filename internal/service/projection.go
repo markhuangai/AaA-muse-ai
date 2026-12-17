@@ -69,6 +69,24 @@ func buildProjection(state *inference.State, own bool, builds []Build) inference
 		paired := len(builds) > 0 && projection.Update != nil && builds[0].Paired(projection.Update.Contact)
 		projection.WorkerOpsReady = projection.Update == nil || (projection.Update.Version == "" && projection.Update.Contract == "") || paired
 		projection.AgentTasksReady = paired && state.WorkerCapability != nil && state.WorkerCapability.AgentTasks
+		if len(builds) > 0 {
+			projection.RequiredVersion = builds[0].Version
+			ready := false
+			projection.RetryReady = &ready
+			if projection.Update != nil {
+				err := admitUpdateRetry(builds[0], worker.ControlAdmission{Contact: *projection.Update, RetryPending: projection.RetryPending})
+				ready = err == nil
+				var rejection *inference.Rejection
+				if errors.As(err, &rejection) {
+					projection.RetryReason = rejection.Reason
+				}
+				if m := projection.Management; m != nil {
+					projection.AgentTasksReady = projection.AgentTasksReady || m.Tasks && state.WorkerCapability != nil && state.WorkerCapability.AgentTasks && m.Pair == projection.Update.Contact
+				}
+			} else {
+				projection.RetryReason = "worker_version_unknown"
+			}
+		}
 	}
 	return projection
 }

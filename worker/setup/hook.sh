@@ -17,4 +17,10 @@ if [[ ${HATCH_HOOK_DRY_RUN:-0} == 1 || ${HATCH_HOOK_DRY_RUN:-0} == true ]]; then
   silent 'Dry run: no worker reads, writes, network or broker pull'
   exit 0
 fi
+manager=@LAUNCHER@.management
+if [[ -x "$manager" ]]; then
+  if ! timeout -s KILL 5 "$manager" >&2; then
+    printf '%s\n' '{"level":"WARN","msg":"worker.management_failed","phase":"detector","outcome":"work_check_continues"}' >&2
+  fi
+fi
 exec @LAUNCHER@ hook-check

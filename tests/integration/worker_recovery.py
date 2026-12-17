@@ -188,12 +188,12 @@ class WorkerRecovery(WorkerSetup):
 
     def remote_replay(self, worker):
         op = self.worker_control(worker, "ops", {"protocol_version": 1, "submission_id": "recovery-doctor", "kind": "doctor"})
-        op_result = "/api/v1/worker/ops/" + op["id"] + "/result"
+        op_result = "/api/v1/worker/management/v1/ops/" + op["id"] + "/result"
         self.proxy.lose_worker_replies[op_result] = 1
-        self.tick(worker, want=1)
-        pending = json.loads((worker["state"] / "hook-op.json").read_text())["pending_result"]
+        require(self.tick(worker)["outcome"] == "idle", "management delivery loss blocked the work poll")
+        pending = json.loads((worker["state"] / "management" / "exchange.json").read_text())["result"]
         require(self.worker_control(worker, "ops/" + op["id"])["state"] == "succeeded", "lost doctor reply lost its accepted result")
-        require(self.tick(worker)["outcome"] == "worker_op_settled", "doctor result did not replay from the journal")
+        require(self.tick(worker)["outcome"] == "idle", "doctor result did not replay from the journal")
         require(any(event["msg"] == "receipt.replayed" and event["submission_id"] == pending["submission_id"]
                     for event in self.export_operation(op["id"])), "broker export did not prove exact doctor replay")
 
@@ -237,8 +237,8 @@ class WorkerRecovery(WorkerSetup):
         self.proxy.target = urllib.parse.urlsplit(self.origin_url)
         self.ready(self.broker, self.origin_url)
         queued = self.worker_control(worker, "ops", {"protocol_version": 1, "submission_id": "wait-for-background", "kind": "doctor"})
-        require(self.tick(worker)["outcome"] == "background_task_active" and self.worker_control(worker, "ops/" + queued["id"])["state"] == "queued",
-                "broker restart admitted a second lane while the task held its slot")
+        require(self.tick(worker)["outcome"] == "background_task_active" and self.worker_control(worker, "ops/" + queued["id"])["state"] == "succeeded",
+                "read-only doctor could not report on the held task")
         deadline = datetime.fromisoformat(task["deadline_at"].replace("Z", "+00:00"))
         time.sleep(max(0, (deadline - datetime.now(timezone.utc)).total_seconds()) + 1.25)
         notice = json.loads(self.native_cli(worker, "watchdog-check"))
@@ -249,7 +249,7 @@ class WorkerRecovery(WorkerSetup):
         reply = self.native_cli(worker, "hook-task-abort", "--launch-id", wake["launch_id"], "--run-id", wake["expected_run_id"],
                                 "--reason", "execution_failed", "--summary", "Controlled stop after deadline")
         require(json.loads(reply)["outcome"] == "settlement_saved", "late stop lacked a correlated settlement")
-        require(self.tick(worker)["outcome"] == "background_task_settled" and self.tick(worker)["outcome"] == "worker_op_settled",
+        require(self.tick(worker)["outcome"] == "background_task_settled" and self.tick(worker)["outcome"] == "idle",
                 "settlement did not permit the next lane")
         records = self.export_operation(task["id"])
         require(any(event["msg"] == "agent_task.deadline_exceeded" and event["busy_hold"] and event["level"] == "ERROR" for event in records),

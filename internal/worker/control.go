@@ -36,6 +36,7 @@ type OpRequest struct {
 }
 
 type TaskRequest struct {
+	Installation *Contact `json:"installation,omitempty"`
 	ControlRequest
 	Prompt string `json:"prompt"`
 	Title  string `json:"title,omitempty"`
@@ -91,6 +92,10 @@ type ControlGrant struct {
 }
 
 type ControlItem struct {
+	RequestID        string            `json:"submission_id,omitempty"`
+	CancelID         string            `json:"cancel_submission_id,omitempty"`
+	Management       bool              `json:"management,omitempty"`
+	SeenAt           *time.Time        `json:"seen_at,omitempty"`
 	ID               string            `json:"id"`
 	WorkerID         string            `json:"worker_id"`
 	Kind             string            `json:"kind,omitempty"`
@@ -121,6 +126,12 @@ type ControlPage struct {
 }
 
 type ControlProjection struct {
+	Management      *ManagementStatus `json:"management,omitempty"`
+	RequiredVersion string            `json:"required_version,omitempty"`
+	RetryReady      *bool             `json:"retry_ready,omitempty"`
+	RetryReason     string            `json:"retry_reason,omitempty"`
+	RetryPending    bool              `json:"-"`
+
 	WorkerOpsReady         bool         `json:"worker_ops_ready"`
 	AgentTasksReady        bool         `json:"agent_tasks_ready"`
 	PromptContract         string       `json:"prompt_contract,omitempty"`
@@ -174,6 +185,7 @@ func TaskResultValid(result TaskResult) bool {
 }
 
 type ControlRef struct {
+	Pickup       bool
 	Lane         string
 	WorkerID     string
 	ItemID       string
@@ -196,6 +208,7 @@ type ControlRecord struct {
 }
 
 type ControlAdmission struct {
+	Management   *ManagementStatus
 	Now          time.Time
 	Contact      UpdateStatus
 	Capability   *Capability
@@ -220,7 +233,7 @@ func (r *ControlRecord) Interrupt(state, reason string, now time.Time) {
 	r.State, r.Reason, r.FinishedAt = state, reason, &now
 	stage := "dispatch_queue"
 	r.RemoteOutcome = "not_started"
-	if r.Held || r.UpdateID != "" {
+	if r.Held || r.UpdateID != "" || r.ClaimedAt != nil {
 		r.RemoteOutcome = "unknown"
 		stage = "awaiting_native_start"
 		if r.StartedAt != nil || r.UpdateID != "" || r.Kind != "" {

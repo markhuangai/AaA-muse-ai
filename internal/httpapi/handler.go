@@ -140,7 +140,7 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	route, requestedWorker := routeFor(path)
 	hook := hookRequest(r)
-	if !hook && (route == workerOpResult || strings.HasPrefix(route, taskWorkerBase)) {
+	if !hook && (route == managementCheck || route == managementPickup || route == workerOpResult || strings.HasPrefix(route, taskWorkerBase)) {
 		route = "unmatched"
 	}
 	logger := h.Logger.With("request_id", id, "route", route)
@@ -389,7 +389,7 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			if !compatible {
 				return
 			}
-			if route == workerPullRoute || route == workerPresenceRoute || route == workerUpdateRoute ||
+			if route == managementCheck || route == managementPickup || route == workerPullRoute || route == workerPresenceRoute || route == workerUpdateRoute ||
 				route == workerOpResult || strings.HasPrefix(route, taskWorkerBase) {
 				role = "worker"
 			} else {
@@ -521,6 +521,8 @@ func (h *Handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.export(w, r, logger)
 	case "/api/v1/admin/setup-prompts":
 		h.setupRequest(w, r, logger, body)
+	case managementCheck, managementPickup:
+		h.workerManagement(w, r, logger, route, body)
 	case workerUpdateRoute:
 		h.workerUpdateRequest(w, r, logger, body)
 	case "/v1/models", "/v1/chat/completions":

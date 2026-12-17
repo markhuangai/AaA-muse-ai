@@ -395,6 +395,57 @@ class Updates(WorkerSetup):
         self.receipt("worker_updates.published_first_hop", archived=PUBLISHED, malformed_hook_refused=True, unwritable_untouched=True,
                      retry_backoff_bypassed=True, retry_nil_bypassed=True, skill_path_backfilled=True, same_worker=True)
 
+    def recovery_while_behind(self, worker):
+        projection, _ = self.worker_projection(worker)
+        pair = projection["management"]["pair"]
+        require(pair["version"] == RC and projection["required_version"] == NEXT and projection["agent_tasks_ready"],
+                "the last confirmed manager was lost across a failed update")
+        launcher = worker["home"] / ".local/share/aaa-muse-worker-hook-v1/bin/aaa-muse-worker"
+        manager = launcher.with_name(launcher.name + ".management")
+        previous = manager.read_bytes()
+        original = launcher.read_bytes()
+        calls = self.proxy.worker_requests
+        dry = json.loads(self.hook(worker, dry=True).stdout)
+        require(dry["action"] == "silent" and self.proxy.worker_requests == calls,
+                "dry run contacted a broker with an installed management entry")
+        doctor = self.worker_control(worker, "ops", {"protocol_version": 1, "submission_id": "behind-doctor", "kind": "doctor"})
+        try:
+            launcher.write_bytes(b"#!/bin/sh\nexit 1\n")
+            self.tick(worker, want=1)
+        finally:
+            launcher.write_bytes(original)
+        report = self.worker_control(worker, "ops/" + doctor["id"])
+        require(report["state"] == "succeeded" and report["result"]["required_version"] == NEXT and
+                report["result"]["management_version"] == RC, "the failed launcher disabled independent Doctor")
+        observed, _ = self.worker_projection(worker)
+        for field in ("last_poll_at", "last_contact_at", "current_claim"):
+            require(observed[field] == projection[field], "Doctor changed work state")
+        events = self.worker_capture(worker, "--management")
+        require(any(e["msg"] == "worker.http_exchange" and e.get("operation_id") == doctor["id"] and e["http_status"] == 200
+                    for e in events), "protected diagnostics did not show Doctor delivery")
+        try:
+            manager.write_bytes(b"#!/bin/sh\nexec sleep 60\n")
+            started = time.monotonic()
+            require(self.tick(worker)["outcome"] == "idle" and time.monotonic() - started < 30,
+                    "hung management process prevented the ordinary tick")
+        finally:
+            manager.write_bytes(previous)
+        task = self.worker_control(worker, "agent-tasks", {"protocol_version": 1, "submission_id": "behind-task",
+                                   "installation": pair, "prompt": "Check the controlled installation"})
+        self.proxy.lose_worker_replies["/api/v1/worker/management/v1/pickup"] = 1
+        self.tick(worker, want=1)
+        require(launcher.read_bytes() == original, "an uncertain pickup changed the launcher")
+        require((worker["state"] / "management-pickup.json").exists(), "lost grant lacked a durable intent")
+        _, brief = self.start_agent_task(worker, task)
+        require(brief["prompt"] == "Check the controlled installation", "skewed task start lost the authorized prompt")
+        require(self.tick(worker)["outcome"] == "background_task_active" and launcher.read_bytes() == original,
+                "held task emitted another wake or switched the launcher")
+        reply = self.native_cli(worker, "hook-task-finish", "--task-id", task["id"], "--input", "-",
+                                input_text=json.dumps({"result_text": "checked"}))
+        require(json.loads(reply)["outcome"] == "accepted" and self.tick(worker)["outcome"] == "background_task_settled",
+                "skewed management task did not retain its slot through settlement")
+        require(self.native_cli(worker, "--version").strip() == RC, "management work switched the release")
+
     def exercise(self):
         self.setup()
         self.releases = self.packages()
@@ -470,15 +521,33 @@ class Updates(WorkerSetup):
                 "watchdog lost the failed update after idle contact")
         require(not json.loads(self.native_cli(worker, "watchdog-check"))["notify"], "watchdog repeated a failed update notice")
 
+        self.recovery_while_behind(worker)
         self.allow_pair(STABLE)
         # The old journal was closed by a failed attempt, so the explicit retry can clear broker suppression.
+        manager = worker["home"] / ".local/share/aaa-muse-worker-hook-v1/bin/aaa-muse-worker.management"
+        previous_manager = manager.read_bytes()
         retry = self.worker_control(worker, "ops", {"protocol_version": 1, "submission_id": "newer-worker-retry", "kind": "retry_update"})
         self.assets.mode = ""
         require(self.tick(worker)["outcome"] == "update_awaiting_confirmation", "forward idle switch did not activate the verified pair")
         self.proxy.lose_worker_replies["/api/v1/worker/update"] = 1
         self.tick(worker, want=1)
+        require(manager.read_bytes() == previous_manager, "crash before confirmation removed the working manager")
+        before = self.worker_projection(worker)[0]["management"]
         self.tick(worker)
+        require(self.worker_projection(worker)[0]["management"]["checked_at"] != before["checked_at"],
+                "restart did not run previous manager")
+        require(manager.read_bytes() != previous_manager, "confirmed probe did not replace the entry")
         self.record_update(worker, "confirmed", STABLE)
+        replacement = manager.read_bytes()
+        self.proxy.lose_worker_replies["/api/v1/worker/management/v1/check"] = 1
+        self.tick(worker)
+        require(manager.read_bytes() == replacement and "request" in json.loads(
+            (worker["state"] / "management/exchange.json").read_text()), "post-switch lost reply discarded the trusted entry")
+        self.tick(worker)
+        require(manager.read_bytes() == replacement and "request" not in json.loads(
+            (worker["state"] / "management/exchange.json").read_text()), "restarted manager did not replay the lost check")
+        require(self.worker_projection(worker)[0]["management"]["pair"]["version"] == STABLE,
+                "the verified successor did not take over management after work confirmation")
         require(self.worker_control(worker, "ops/" + retry["id"])["state"] == "succeeded", "newer retry did not wait for paired pull")
         require(worker["credential"] == original and (worker["state"] / "credential.key").read_text().strip() == original,
                 "auto-update replaced the worker identity")

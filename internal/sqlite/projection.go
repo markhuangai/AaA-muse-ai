@@ -11,9 +11,11 @@ import (
 
 const projectionRows = `SELECT w.id, w.revoked_at, w.last_contact_at, c.data, p.last_poll_at, p.result, u.data, rt.data,
 	cap.agent_tasks, cap.prompt_contract, cap.observed_at, cap.scheduled_at, slot.lane, op.data, task.data,
-	usage.used_percent, usage.observed_at, usage.reset_label, held.data, e.id, e.state, e.deadline_at
-	FROM aaa_workers w
-	LEFT JOIN aaa_worker_connections c ON c.worker_id=w.id
+	usage.used_percent, usage.observed_at, usage.reset_label, held.data, e.id, e.state, e.deadline_at, mg.status,
+ EXISTS(SELECT 1 FROM aaa_worker_ops pending WHERE pending.worker_id=w.id AND pending.kind='retry_update' AND pending.state IN ('queued','running'))
+ FROM aaa_workers w
+	LEFT JOIN aaa_worker_management mg ON mg.worker_id=w.id
+ LEFT JOIN aaa_worker_connections c ON c.worker_id=w.id
 	LEFT JOIN aaa_worker_polls p ON p.worker_id=w.id
 	LEFT JOIN aaa_worker_updates u ON u.worker_id=w.id
 	LEFT JOIN aaa_worker_routing rt ON rt.worker_id=w.id
@@ -86,13 +88,13 @@ func (r *Repository) workerProjections(ctx context.Context, ids []string, own bo
 func scanProjection(row scanner, now time.Time, own bool) (*inference.State, error) {
 	state := &inference.State{Now: now}
 	var revoked, contact, polled, capabilityAt, capabilitySchedule, usageAt, deadline *int64
-	var connection, poll, update, routing, op, task, held []byte
+	var connection, poll, update, routing, op, task, held, management []byte
 	var tasks *bool
 	var contract, lane, reset, experimentID, experimentState *string
 	var used *float64
 	if err := row.Scan(&state.WorkerID, &revoked, &contact, &connection, &polled, &poll, &update, &routing,
 		&tasks, &contract, &capabilityAt, &capabilitySchedule, &lane, &op, &task, &used, &usageAt, &reset, &held,
-		&experimentID, &experimentState, &deadline); err != nil {
+		&experimentID, &experimentState, &deadline, &management, &state.ControlProjection.RetryPending); err != nil {
 		return nil, err
 	}
 	if revoked != nil && own {
@@ -111,6 +113,11 @@ func scanProjection(row scanner, now time.Time, own bool) (*inference.State, err
 			if err := decodeInference(field.data, field.dest); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if !own && revoked == nil && management != nil {
+		if err := decodeInference(management, &state.ControlProjection.Management); err != nil {
+			return nil, err
 		}
 	}
 	if update != nil {

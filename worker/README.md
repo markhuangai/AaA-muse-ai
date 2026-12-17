@@ -15,7 +15,15 @@ If a wake, start, output delivery or producer remains uncertain, the slot stays 
 
 ## Remote operations and background tasks
 
-Open the paired worker in the control portal to request a local doctor report or filtered diagnostics. The idle detector handles these operations without waking Muse. A failed update can receive a retry request and still requires the broker's verified newer paired archive.
+Open **Workers** and compare **Last management check**, **Last work poll** and **Last contact**. The 15-second detector makes a separate outbound management check before ordinary work. A successful check proves management reachability only. It cannot refresh a work lease, settle a claim or confirm an upgrade. The scheduler may serialize invocations.
+
+- **Run doctor** requests a dated, read-only snapshot. It can run while work is held, the launcher fails or versions differ. Preserve uncertain claims. A prior report can be stale. Full filtered diagnostics still need an idle paired worker.
+- **Retry update** queues one request for a newer verified pair. Wait for the worker to observe it, resolve pending exchanges and become idle. The brokers must agree on the release. Only a fresh matching work poll confirms the new installation. A historical confirmation names its original target.
+- **Send prompt** queues a background task on the confirmed installation with a verified v2 hook. It uses existing Muse tools and waits for the exclusive slot. The default five minutes start at submission. Cancel queued tasks in the drawer. An uncertain launch remains held. If the response is lost, refresh activity and match the original submission before trying again.
+
+The first capable pair requires a successful verified update and a matching work poll. Wait for a management check before relying on remote recovery. Workers on 1.1.1-rc.3 or 1.1.2-rc.0 cannot receive these checks yet. If the scheduler, detector, network or private state fails, inspect the registered hook and launcher in the owning main chat. That chat is also required to grant permissions or change native registrations. Preserve existing journals and enrollment. Never reinstall over an unresolved claim.
+
+Before another broker change, stop new assignments, drain all jobs and tasks, and wait for outstanding update attempts to complete. Resolve any unknown outcomes on their original pair. Schema 8 retains earlier holds and receipts. Avoid downgrading a migrated store.
 
 An idle paired update refreshes the detector and the on-disk skill using atomic file writes. The journal stays in place until these files and the installation record are updated and the broker acknowledges the new binary. During the first upgrade from `1.1.1-rc.1`, the candidate validates the detector and skill before the old updater switches the launcher.
 
@@ -30,6 +38,8 @@ Muse retains the goal-owned cron definition when the launcher updates. For an ho
 ## Diagnostics
 
 Use `diagnostics-export --state-dir /absolute/path --since RFC3339 --until RFC3339 --decode`. Require `complete: true` and `omissions: []`. Keep the raw exports private. Match worker, hook, wake invocation, original poll, claim, launch and submission IDs. Join setup, request or operation IDs with the management-authenticated `/api/v1/admin/diagnostics/export` on each participating broker. INFO shows claim, binding and settlement. WARN records refusals and stalls. Protected DEBUG includes the bounded exchanges.
+
+Use the same UTC range with `diagnostics-export --management --since RFC3339 --until RFC3339 --decode` for the separate 2 MiB management capture. The ordinary capture retains 126 MiB. Check both envelopes for omissions. Match `worker.management_check` by worker, invocation and sequence, then join operation and request IDs to the protected broker export. A missed check alone cannot identify the cause.
 
 Filter `hook.watchdog_check` and `hook.watchdog_notice` by `worker_id`, `hook_id` and `watchdog_job_id`. Compare `checked_at` spacing with the scheduler’s native readback. `watchdog_every: "5m"` reports the launcher’s expected cadence. A tick older than `300_000` ms can raise a warning. Repeat checks on the same boot deduplicate the same stale-hook incident. A new boot ID can produce another warning during the same outage. Inspect the exact hook from the main Muse chat and verify its next authenticated tick and the INFO recovery notice.
 

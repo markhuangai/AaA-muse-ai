@@ -38,7 +38,11 @@ const updateReasons = new Map([
 ]);
 
 function updateLabel(worker: Worker) {
-  return updateLabels.get(worker.worker_update?.state ?? '');
+  const update = worker.worker_update;
+  if (update?.state === 'confirmed' && worker.required_version && update.version !== worker.required_version) {
+    return 'Previously confirmed ' + (update.target?.version ?? update.version ?? 'unknown version');
+  }
+  return updateLabels.get(update?.state ?? '');
 }
 
 function formatOfflineDuration(milliseconds: number) {
@@ -101,9 +105,11 @@ function WorkerDetail({ worker, controller, view }: { worker: Worker; controller
       <section className="data-panel"><h3>Broker contact</h3><dl className="identity-list">
         <div><dt>Contact status</dt><dd>{stateName(worker.connection_status)}</dd></div>
         <div><dt>Last contact</dt><dd>{timestamp(worker.last_contact_at)}</dd></div>
+        <div><dt>Last management check</dt><dd>{timestamp(worker.management?.checked_at ?? null)}</dd></div>
+        {worker.required_version && <div><dt>Required version</dt><dd>{worker.required_version}</dd></div>}
         <div><dt>Last work poll</dt><dd>{timestamp(worker.last_poll_at ?? null)}</dd></div>
         <div><dt>Installed version</dt><dd>{update?.version ?? 'Not reported'}</dd></div>
-        {update?.target && <div><dt>Paired version</dt><dd>{update.target.version}</dd></div>}
+        {update?.target && <div><dt>{worker.required_version && worker.required_version !== update.target.version ? 'Previous target' : 'Paired version'}</dt><dd>{update.target.version}</dd></div>}
         {updateLabel(worker) && <div><dt>Automatic updates</dt><dd>{updateLabel(worker)}</dd></div>}
         {update?.reason && updateReasons.has(update.reason) && <div><dt>Reason</dt><dd>{updateReasons.get(update.reason)}</dd></div>}
         {update?.retry_at && <div><dt>Retry after</dt><dd>{timestamp(update.retry_at)}</dd></div>}
